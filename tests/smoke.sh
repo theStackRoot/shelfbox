@@ -1,0 +1,328 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+TEST_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+PROJECT_ROOT="$(cd -- "$TEST_DIR/.." && pwd -P)"
+WORK_ROOT="${SHELFBOX_TEST_ROOT:-${TMPDIR:-/tmp}/shelfbox-tests}"
+STAMP="$(date +%Y%m%d%H%M%S)-$$"
+RUN_ID="smoke-$STAMP"
+RUN_DIR="$WORK_ROOT/run-$RUN_ID"
+PORT_FAIL_DIR="$WORK_ROOT/run-$RUN_ID-port"
+MISSING_DIR="$WORK_ROOT/run-$RUN_ID-missing"
+LOG_DIR="$WORK_ROOT/logs/$RUN_ID"
+
+TEST_USER="smoke-user"
+TEST_PASSWORD="Smoke\"Test\\Pass-${RUN_ID}!"
+HTTP_PID=""
+CURL_TMP=""
+
+mkdir -p "$WORK_ROOT" "$LOG_DIR"
+chmod 700 "$LOG_DIR"
+CURL_TMP=$(mktemp -d "${TMPDIR:-/tmp}/shelfbox-smoke.XXXXXX")
+
+fail() {
+  printf '[smoke] FAIL: %s\n' "$*" >&2
+  exit 1
+}
+
+pass() {
+  printf '[smoke] PASS: %s\n' "$*"
+}
+
+assert_eq() {
+  local actual=$1 expected=$2 message=$3
+  if [ "$actual" != "$expected" ]; then
+    fail "$message (expected '$expected', got '$actual')"
+  fi
+}
+
+assert_not_empty() {
+  local value=$1 message=$2
+  if [ -z "$value" ]; then
+    fail "$message"
+  fi
+}
+
+secret_in_file() {
+  local file=$1 secret=$2
+  printf '%s\n' "$secret" | grep -Fq -f - -- "$file"
+}
+
+secret_in_tree() {
+  local dir=$1 secret=$2
+  printf '%s\n' "$secret" | grep -RFq -f - -- "$dir"
+}
+
+port_is_in_use() {
+  local port=$1
+  (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null
+}
+
+pick_port() {
+  local attempt port
+  for attempt in $(seq 1 200); do
+    port=$((18000 + (RANDOM % 12000)))
+    if ! port_is_in_use "$port"; then
+      printf '%s' "$port"
+      return 0
+    fi
+  done
+  fail "Could not find a free loopback port."
+}
+
+prepare_run() {
+  local dir=$1 port=$2
+  mkdir -p "$dir"
+  cp "$PROJECT_ROOT/.env.example" "$dir/.env.example"
+  cp "$PROJECT_ROOT/compose.yaml" "$dir/compose.yaml"
+  cp "$PROJECT_ROOT/install.sh" "$dir/install.sh"
+  chmod +x "$dir/install.sh"
+  sed -i "s/^HERMES_WEBAPP_PORT=.*/HERMES_WEBAPP_PORT=$port/" "$dir/.env.example"
+}
+
+dc() {
+  (cd "$RUN_DIR" && docker compose "$@")
+}
+
+cleanup() {
+  local rc=$?
+  trap - EXIT
+
+  if [ -n "$HTTP_PID" ] && kill -0 "$HTTP_PID" 2>/dev/null; then
+    kill "$HTTP_PID" 2>/dev/null || true
+    wait "$HTTP_PID" 2>/dev/null || true
+  fi
+
+  local dir
+  for dir in "$RUN_DIR" "$PORT_FAIL_DIR"; do
+    if [ -f "$dir/compose.yaml" ]; then
+      (cd "$dir" && docker compose down -v --remove-orphans >/dev/null 2>&1) || true
+    fi
+  done
+
+  if [ -n "$CURL_TMP" ] && [ -d "$CURL_TMP" ]; then
+    rm -rf -- "$CURL_TMP" || true
+  fi
+
+  if [ "$rc" -eq 0 ]; then
+    rm -rf -- "$RUN_DIR" "$PORT_FAIL_DIR" "$MISSING_DIR" || true
+  else
+    printf '[smoke] Logs retained at %s\n' "$LOG_DIR" >&2
+    printf '[smoke] Run directories retained for debugging.\n' >&2
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+
+json_escape() {
+  local value=$1
+  value=${value//\\/\\\\}
+  value=${value//\"/\\\"}
+  printf '%s' "$value"
+}
+
+login_request() {
+  local password=$1 jar=$2 output=$3 base=$4
+  local payload code
+  payload=$(printf '{"provider":"basic","username":"%s","password":"%s"}' \
+    "$(json_escape "$TEST_USER")" "$(json_escape "$password")")
+  code=$(printf '%s' "$payload" | curl -sS --max-time 10 -o "$output" -w '%{http_code}' \
+    -H 'Content-Type: application/json' --data-binary @- -c "$jar" \
+    "$base/auth/password-login" 2>/dev/null || true)
+  unset payload
+  printf '%s' "$code"
+}
+
+wait_for_webapp() {
+  local base=$1 deadline=$((SECONDS + 300)) code
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    code=$(curl -sS --max-time 3 -o /dev/null -w '%{http_code}' "$base/api/health" 2>/dev/null || true)
+    if [ "$code" = "200" ]; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+PORT=$(pick_port)
+OCCUPIED_PORT=$(pick_port)
+while [ "$OCCUPIED_PORT" = "$PORT" ]; do
+  OCCUPIED_PORT=$(pick_port)
+done
+
+prepare_run "$RUN_DIR" "$PORT"
+printf '[smoke] Run directory: %s\n' "$RUN_DIR"
+printf '[smoke] Log directory: %s\n' "$LOG_DIR"
+printf '[smoke] Loopback port: %s\n' "$PORT"
+
+# --- Fresh install ---------------------------------------------------------
+
+if ! (cd "$RUN_DIR" && printf '%s\n' "$TEST_PASSWORD" | ./install.sh \
+      --webapp-username "$TEST_USER" --webapp-password-stdin) \
+      >"$LOG_DIR/install-fresh.log" 2>&1; then
+  cat "$LOG_DIR/install-fresh.log" >&2
+  fail "Fresh install failed."
+fi
+grep -Fq 'Shelfbox is ready.' "$LOG_DIR/install-fresh.log" || fail "Installer did not report readiness."
+assert_eq "$(stat -c '%a' "$RUN_DIR/.env")" "600" ".env mode is not 0600"
+pass "Fresh install completed"
+
+CID=$(dc ps -q hermes | head -n 1)
+assert_not_empty "$CID" "Hermes container was not created."
+assert_eq "$(docker inspect --format '{{.State.Status}}' "$CID")" "running" "Container is not running."
+assert_eq "$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$CID")" "healthy" "Container is not healthy."
+pass "Container is running and healthy"
+
+mapfile -t PORT_LINES < <(docker port "$CID")
+assert_eq "${#PORT_LINES[@]}" "1" "Expected exactly one published port."
+assert_eq "${PORT_LINES[0]}" "9120/tcp -> 127.0.0.1:$PORT" "Unexpected published port mapping."
+pass "Only loopback Webapp port is published"
+
+BASE="http://127.0.0.1:$PORT"
+code=$(curl -sS --max-time 10 -o "$LOG_DIR/health.json" -w '%{http_code}' "$BASE/api/health" || true)
+assert_eq "$code" "200" "/api/health did not return 200."
+grep -Eq '"ok"[[:space:]]*:[[:space:]]*true' "$LOG_DIR/health.json" || fail "/api/health response is not ok."
+
+code=$(curl -sS --max-time 10 -o "$LOG_DIR/status.json" -w '%{http_code}' "$BASE/api/status" || true)
+assert_eq "$code" "200" "/api/status did not return 200."
+grep -Eq '"auth_required"[[:space:]]*:[[:space:]]*true' "$LOG_DIR/status.json" || fail "Auth gate is not active."
+grep -Eq '"auth_providers"[[:space:]]*:[[:space:]]*\[[^]]*"basic"' "$LOG_DIR/status.json" || fail "Basic auth provider is not registered."
+
+code=$(curl -sS --max-time 10 -o "$LOG_DIR/unauth.json" -w '%{http_code}' "$BASE/api/auth/me" || true)
+assert_eq "$code" "401" "Unauthenticated /api/auth/me did not return 401."
+
+code=$(login_request "wrong-password-for-check" "$CURL_TMP/bad-cookies.txt" "$LOG_DIR/bad-login.json" "$BASE")
+assert_eq "$code" "401" "Wrong password did not return 401."
+
+code=$(login_request "$TEST_PASSWORD" "$CURL_TMP/cookies.txt" "$LOG_DIR/login.json" "$BASE")
+assert_eq "$code" "200" "Correct password login did not return 200."
+
+code=$(curl -sS --max-time 10 -o "$LOG_DIR/me.json" -w '%{http_code}' -b "$CURL_TMP/cookies.txt" "$BASE/api/auth/me" || true)
+assert_eq "$code" "200" "Authenticated session check did not return 200."
+pass "Webapp health, auth gate, rejection, and sign-in verified"
+
+# --- Secret leakage checks -------------------------------------------------
+
+if secret_in_tree "$RUN_DIR" "$TEST_PASSWORD"; then fail "Plaintext password found in deployment files."; fi
+(cd "$RUN_DIR" && docker compose config) >"$LOG_DIR/compose-config.yaml" 2>&1
+if secret_in_file "$LOG_DIR/compose-config.yaml" "$TEST_PASSWORD"; then fail "Plaintext password found in compose config."; fi
+docker inspect "$CID" >"$LOG_DIR/container-inspect.json"
+if secret_in_file "$LOG_DIR/container-inspect.json" "$TEST_PASSWORD"; then fail "Plaintext password found in container inspect output."; fi
+dc logs --no-color hermes >"$LOG_DIR/container.log" 2>&1
+if secret_in_file "$LOG_DIR/container.log" "$TEST_PASSWORD"; then fail "Plaintext password found in container logs."; fi
+if secret_in_file "$LOG_DIR/install-fresh.log" "$TEST_PASSWORD"; then fail "Plaintext password found in installer output."; fi
+dc exec -T hermes cat /opt/data/config.yaml >"$CURL_TMP/config.yaml"
+if secret_in_file "$CURL_TMP/config.yaml" "$TEST_PASSWORD"; then fail "Plaintext password found in Hermes config."; fi
+grep -Fq 'password_hash: scrypt$' "$CURL_TMP/config.yaml" || fail "Hermes config does not contain an scrypt password hash."
+rm -f "$CURL_TMP/config.yaml"
+pass "Plaintext password absent from files, config, inspect output, and logs"
+
+VOLUME_NAME=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/opt/data"}}{{.Name}}{{end}}{{end}}' "$CID")
+assert_not_empty "$VOLUME_NAME" "Could not determine Hermes data volume."
+pass "Hermes data volume: $VOLUME_NAME"
+
+# --- Restart and Compose recreation persistence ---------------------------
+
+dc restart hermes >/dev/null
+wait_for_webapp "$BASE" || fail "Webapp did not return after container restart."
+code=$(curl -sS --max-time 10 -o "$LOG_DIR/me-after-restart.json" -w '%{http_code}' -b "$CURL_TMP/cookies.txt" "$BASE/api/auth/me" || true)
+assert_eq "$code" "200" "Session did not survive container restart."
+pass "Session survives container restart"
+
+dc down >/dev/null
+[ -z "$(dc ps -aq)" ] || fail "Compose container still exists after down."
+docker volume inspect "$VOLUME_NAME" >/dev/null
+dc up -d >/dev/null
+wait_for_webapp "$BASE" || fail "Webapp did not return after Compose recreation."
+CID=$(dc ps -q hermes | head -n 1)
+assert_not_empty "$CID" "Container missing after Compose recreation."
+code=$(curl -sS --max-time 10 -o "$LOG_DIR/me-after-recreate.json" -w '%{http_code}' -b "$CURL_TMP/cookies.txt" "$BASE/api/auth/me" || true)
+assert_eq "$code" "200" "Session did not survive Compose recreation."
+assert_eq "$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/opt/data"}}{{.Name}}{{end}}{{end}}' "$CID")" "$VOLUME_NAME" "Data volume changed after recreation."
+pass "Session and data volume survive Compose down/up"
+
+# --- Rerun installer preserves state --------------------------------------
+
+if ! (cd "$RUN_DIR" && ./install.sh) </dev/null >"$LOG_DIR/install-rerun.log" 2>&1; then
+  cat "$LOG_DIR/install-rerun.log" >&2
+  fail "Installer rerun failed."
+fi
+grep -Fq 'preserving them' "$LOG_DIR/install-rerun.log" || fail "Rerun did not report preserving existing configuration."
+CID=$(dc ps -q hermes | head -n 1)
+assert_eq "$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/opt/data"}}{{.Name}}{{end}}{{end}}' "$CID")" "$VOLUME_NAME" "Data volume changed after installer rerun."
+code=$(curl -sS --max-time 10 -o "$LOG_DIR/me-after-rerun.json" -w '%{http_code}' -b "$CURL_TMP/cookies.txt" "$BASE/api/auth/me" || true)
+assert_eq "$code" "200" "Existing session did not survive installer rerun."
+code=$(login_request "$TEST_PASSWORD" "$CURL_TMP/cookies-rerun.txt" "$LOG_DIR/login-rerun.json" "$BASE")
+assert_eq "$code" "200" "Existing password did not work after installer rerun."
+if secret_in_tree "$RUN_DIR" "$TEST_PASSWORD"; then fail "Plaintext password found in deployment files after rerun."; fi
+docker inspect "$CID" >"$LOG_DIR/container-inspect-rerun.json"
+if secret_in_file "$LOG_DIR/container-inspect-rerun.json" "$TEST_PASSWORD"; then fail "Plaintext password found in container inspect output after rerun."; fi
+if secret_in_file "$LOG_DIR/install-rerun.log" "$TEST_PASSWORD"; then fail "Plaintext password found in rerun output."; fi
+pass "Installer rerun preserves data, password, and session without prompting"
+
+# --- Partial state repair preserves credentials ---------------------------
+
+dc stop hermes >/dev/null
+dc run --rm --no-deps -T hermes sh -c 'hermes config set webapp.enabled false' >/dev/null 2>&1
+if ! (cd "$RUN_DIR" && ./install.sh) </dev/null >"$LOG_DIR/install-partial.log" 2>&1; then
+  cat "$LOG_DIR/install-partial.log" >&2
+  fail "Installer failed to repair partial Webapp configuration."
+fi
+grep -Fq 'Updating Webapp configuration' "$LOG_DIR/install-partial.log" || fail "Installer did not detect incomplete Webapp configuration."
+CID=$(dc ps -q hermes | head -n 1)
+assert_eq "$(docker inspect --format '{{.State.Health.Status}}' "$CID")" "healthy" "Repaired container is not healthy."
+code=$(curl -sS --max-time 10 -o "$LOG_DIR/status-partial.json" -w '%{http_code}' "$BASE/api/status" || true)
+assert_eq "$code" "200" "/api/status failed after partial repair."
+grep -Eq '"auth_required"[[:space:]]*:[[:space:]]*true' "$LOG_DIR/status-partial.json" || fail "Auth gate inactive after partial repair."
+code=$(curl -sS --max-time 10 -o "$LOG_DIR/me-after-partial.json" -w '%{http_code}' -b "$CURL_TMP/cookies.txt" "$BASE/api/auth/me" || true)
+assert_eq "$code" "200" "Existing session did not survive partial config repair."
+code=$(login_request "$TEST_PASSWORD" "$CURL_TMP/cookies-partial.txt" "$LOG_DIR/login-partial.json" "$BASE")
+assert_eq "$code" "200" "Existing password did not work after partial config repair."
+assert_eq "$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/opt/data"}}{{.Name}}{{end}}{{end}}' "$CID")" "$VOLUME_NAME" "Data volume changed after partial repair."
+pass "Partial configuration repair preserves credentials, session, and data volume"
+
+# --- Preflight: occupied port creates no resources ------------------------
+
+prepare_run "$PORT_FAIL_DIR" "$OCCUPIED_PORT"
+python3 -m http.server "$OCCUPIED_PORT" --bind 127.0.0.1 >"$LOG_DIR/port-holder.log" 2>&1 &
+HTTP_PID=$!
+for _attempt in $(seq 1 50); do
+  if port_is_in_use "$OCCUPIED_PORT"; then
+    break
+  fi
+  sleep 0.1
+done
+port_is_in_use "$OCCUPIED_PORT" || fail "Could not start occupied-port test listener."
+
+if (cd "$PORT_FAIL_DIR" && printf '%s\n' "$TEST_PASSWORD" | ./install.sh \
+      --webapp-username "$TEST_USER" --webapp-password-stdin) \
+      >"$LOG_DIR/install-port-fail.log" 2>&1; then
+  fail "Installer succeeded despite an occupied port."
+fi
+grep -Fq "127.0.0.1:$OCCUPIED_PORT is already in use" "$LOG_DIR/install-port-fail.log" || fail "Occupied-port error was not actionable."
+[ ! -e "$PORT_FAIL_DIR/.env" ] || fail "Preflight failure created .env."
+PORT_FAIL_PROJECT=$(basename "$PORT_FAIL_DIR")
+assert_eq "$(docker ps -aq --filter "label=com.docker.compose.project=$PORT_FAIL_PROJECT")" "" "Preflight failure created a container."
+assert_eq "$(docker volume ls -q --filter "label=com.docker.compose.project=$PORT_FAIL_PROJECT")" "" "Preflight failure created a volume."
+
+kill "$HTTP_PID" 2>/dev/null || true
+wait "$HTTP_PID" 2>/dev/null || true
+HTTP_PID=""
+pass "Occupied-port preflight failure exits non-zero and creates no resources"
+
+# --- Preflight: missing compose file --------------------------------------
+
+mkdir -p "$MISSING_DIR"
+cp "$PROJECT_ROOT/install.sh" "$MISSING_DIR/install.sh"
+chmod +x "$MISSING_DIR/install.sh"
+if (cd "$MISSING_DIR" && printf '%s\n' "$TEST_PASSWORD" | ./install.sh \
+      --webapp-username "$TEST_USER" --webapp-password-stdin) \
+      >"$LOG_DIR/install-missing-file.log" 2>&1; then
+  fail "Installer succeeded without compose.yaml."
+fi
+grep -Fq 'Missing compose.yaml' "$LOG_DIR/install-missing-file.log" || fail "Missing-file error was not actionable."
+[ ! -e "$MISSING_DIR/.env" ] || fail "Missing-file preflight failure created .env."
+pass "Missing-file preflight failure exits non-zero and creates no resources"
+
+printf '[smoke] All checks passed. Logs: %s\n' "$LOG_DIR"

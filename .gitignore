@@ -1,0 +1,8 @@
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+
+# Runtime files
+*.log
+.DS_Store
