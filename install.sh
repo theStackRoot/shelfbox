@@ -195,6 +195,9 @@ inspect_state() {
 
   if ! docker compose run --rm --no-deps -T hermes sh -c '
       set -u
+      mkdir -p /opt/data/logs
+      chown hermes:hermes /opt/data/logs
+      chmod 700 /opt/data/logs
       get_raw() { hermes config get "$1" --raw 2>/dev/null | tail -n 1 || true; }
       get_json() { hermes config get "$1" --json 2>/dev/null | tail -n 1 || true; }
       enabled=$(get_json webapp.enabled)

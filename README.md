@@ -9,7 +9,7 @@
 - Uses the official `nousresearch/hermes-agent` image, pinned to `v1.0.8` by multi-arch digest.
 - Runs the gateway and Webapp at `http://127.0.0.1:9120` (configurable loopback port).
 - Publishes only the Webapp port on loopback. The API server is not enabled or published.
-- Stores all Hermes state in a named Docker volume at `/opt/data`.
+- Stores all Hermes state in a named Docker volume at `/opt/data` and restricts `/opt/data/logs` to `hermes` (`0700`).
 - Creates a Webapp username and scrypt password hash, plus a persistent session-signing secret.
 - Re-running `install.sh` preserves existing data and credentials.
 - Leaves model provider and model selection to the Webapp onboarding flow.

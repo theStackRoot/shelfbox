@@ -172,7 +172,8 @@ CID=$(dc ps -q hermes | head -n 1)
 assert_not_empty "$CID" "Hermes container was not created."
 assert_eq "$(docker inspect --format '{{.State.Status}}' "$CID")" "running" "Container is not running."
 assert_eq "$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$CID")" "healthy" "Container is not healthy."
-pass "Container is running and healthy"
+assert_eq "$(dc exec -T hermes stat -c '%a %U:%G' /opt/data/logs)" "700 hermes:hermes" "Hermes logs directory is not private (0700 hermes:hermes)."
+pass "Container is running and healthy with a private 0700 logs directory"
 
 mapfile -t PORT_LINES < <(docker port "$CID")
 assert_eq "${#PORT_LINES[@]}" "1" "Expected exactly one published port."
@@ -240,10 +241,12 @@ assert_not_empty "$CID" "Container missing after Compose recreation."
 code=$(curl -sS --max-time 10 -o "$LOG_DIR/me-after-recreate.json" -w '%{http_code}' -b "$CURL_TMP/cookies.txt" "$BASE/api/auth/me" || true)
 assert_eq "$code" "200" "Session did not survive Compose recreation."
 assert_eq "$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/opt/data"}}{{.Name}}{{end}}{{end}}' "$CID")" "$VOLUME_NAME" "Data volume changed after recreation."
-pass "Session and data volume survive Compose down/up"
+assert_eq "$(dc exec -T hermes stat -c '%a' /opt/data/logs)" "700" "Logs directory mode was not preserved across Compose recreation."
+pass "Session, data volume, and private logs directory survive Compose down/up"
 
 # --- Rerun installer preserves state --------------------------------------
 
+dc exec -T hermes chmod 755 /opt/data/logs
 if ! (cd "$RUN_DIR" && ./install.sh) </dev/null >"$LOG_DIR/install-rerun.log" 2>&1; then
   cat "$LOG_DIR/install-rerun.log" >&2
   fail "Installer rerun failed."
@@ -251,6 +254,7 @@ fi
 grep -Fq 'preserving them' "$LOG_DIR/install-rerun.log" || fail "Rerun did not report preserving existing configuration."
 CID=$(dc ps -q hermes | head -n 1)
 assert_eq "$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/opt/data"}}{{.Name}}{{end}}{{end}}' "$CID")" "$VOLUME_NAME" "Data volume changed after installer rerun."
+assert_eq "$(dc exec -T hermes stat -c '%a %U:%G' /opt/data/logs)" "700 hermes:hermes" "Installer rerun did not enforce 0700 hermes:hermes on the logs directory."
 code=$(curl -sS --max-time 10 -o "$LOG_DIR/me-after-rerun.json" -w '%{http_code}' -b "$CURL_TMP/cookies.txt" "$BASE/api/auth/me" || true)
 assert_eq "$code" "200" "Existing session did not survive installer rerun."
 code=$(login_request "$TEST_PASSWORD" "$CURL_TMP/cookies-rerun.txt" "$LOG_DIR/login-rerun.json" "$BASE")
@@ -280,6 +284,7 @@ assert_eq "$code" "200" "Existing session did not survive partial config repair.
 code=$(login_request "$TEST_PASSWORD" "$CURL_TMP/cookies-partial.txt" "$LOG_DIR/login-partial.json" "$BASE")
 assert_eq "$code" "200" "Existing password did not work after partial config repair."
 assert_eq "$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/opt/data"}}{{.Name}}{{end}}{{end}}' "$CID")" "$VOLUME_NAME" "Data volume changed after partial repair."
+assert_eq "$(dc exec -T hermes stat -c '%a %U:%G' /opt/data/logs)" "700 hermes:hermes" "Logs directory permissions changed after partial repair."
 pass "Partial configuration repair preserves credentials, session, and data volume"
 
 # --- Preflight: occupied port creates no resources ------------------------
