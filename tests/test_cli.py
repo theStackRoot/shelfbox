@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import argparse
 import importlib.machinery
 import importlib.util
 import io
 import json
 import os
 import stat
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -80,6 +82,47 @@ def make_archive(directory: Path, members: list[tuple[str, bytes]]) -> Path:
     return archive
 
 
+def make_custom_archive(
+    directory: Path,
+    members: list[tuple[tarfile.TarInfo, bytes | None]],
+    *,
+    file_count: int,
+    data_bytes: int,
+) -> Path:
+    archive = directory / "custom.tar.gz"
+    manifest = {
+        "schema": 1,
+        "product": "shelfbox",
+        "kind": "backup",
+        "created_at": "2026-01-01T00:00:00Z",
+        "image_ref": OLD_REF,
+        "note": "",
+        "file_count": file_count,
+        "data_bytes": data_bytes,
+    }
+    payload = (json.dumps(manifest) + "\n").encode()
+    with tarfile.open(archive, "w:gz") as tar:
+        info = tarfile.TarInfo("manifest.json")
+        info.size = len(payload)
+        info.mode = 0o600
+        tar.addfile(info, io.BytesIO(payload))
+        root = tarfile.TarInfo("data")
+        root.type = tarfile.DIRTYPE
+        root.mode = 0o755
+        tar.addfile(root)
+        for member, data in members:
+            if data is not None:
+                member.size = len(data)
+                tar.addfile(member, io.BytesIO(data))
+            else:
+                tar.addfile(member)
+    digest = sb.sha256_file(archive)
+    (archive.with_name(archive.name + ".sha256")).write_text(
+        f"{digest}  {archive.name}\n", encoding="utf-8"
+    )
+    return archive
+
+
 class RefAndUpdateSelectionTests(unittest.TestCase):
     def test_parse_ref_accepts_official_digest_and_rejects_floating(self):
         parsed = sb.parse_ref(OLD_REF)
@@ -116,6 +159,46 @@ class RefAndUpdateSelectionTests(unittest.TestCase):
     def test_select_latest_stable_rejects_no_candidates(self):
         with self.assertRaises(sb.ShelfBoxError):
             sb.select_latest_stable({"results": [{"name": "canary"}]})
+
+    def test_registry_pagination_follows_next_to_later_stable_tag(self):
+        pages = [
+            {
+                "results": [
+                    {
+                        "name": "v2026.9.24",
+                        "digest": "sha256:" + "7" * 64,
+                        "last_updated": "2026-09-24T10:18:08.966841Z",
+                    },
+                    {
+                        "name": "v1.0.8",
+                        "digest": "sha256:" + "8" * 64,
+                        "last_updated": "2026-12-20T08:08:11.826117Z",
+                    },
+                ],
+                "next": "https://hub.docker.com/v2/repositories/nousresearch/hermes-agent/tags?page=2",
+            },
+            {
+                "results": [
+                    {
+                        "name": "v1.1.0",
+                        "digest": NEW_DIGEST,
+                        "last_updated": "2026-12-23T20:37:42.581496Z",
+                        "images": [
+                            {"os": "linux", "architecture": "amd64"},
+                            {"os": "linux", "architecture": "arm64"},
+                        ],
+                    }
+                ],
+                "next": None,
+            },
+        ]
+        with mock.patch.object(sb, "_fetch_registry_page", side_effect=pages) as fetch:
+            latest = sb.latest_stable_release()
+        self.assertEqual(latest["tag"], "v1.1.0")
+        self.assertEqual(latest["ref"], NEW_REF)
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(fetch.call_args_list[0].args[0], sb.REGISTRY_TAGS_URL)
+        self.assertIn("page=2", fetch.call_args_list[1].args[0])
 
     def test_update_check_latest_is_read_only_and_reports_target(self):
         with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp_name:
@@ -212,6 +295,45 @@ class ArchiveGuardTests(unittest.TestCase):
             with self.assertRaises(sb.ShelfBoxError):
                 sb.extract_archive(archive, root / "out")
 
+    def test_extract_accepts_root_relative_hardlink_target(self):
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp_name:
+            root = Path(tmp_name)
+            base = tarfile.TarInfo("data/base.txt")
+            base.type = tarfile.REGTYPE
+            base.mode = 0o644
+            link = tarfile.TarInfo("data/sub/link.txt")
+            link.type = tarfile.LNKTYPE
+            link.linkname = "data/base.txt"
+            link.mode = 0o644
+            archive = make_custom_archive(
+                root, [(base, b"shared"), (link, None)], file_count=1, data_bytes=6
+            )
+            data_root, _ = sb.extract_archive(archive, root / "out")
+            extracted_base = data_root / "base.txt"
+            extracted_link = data_root / "sub" / "link.txt"
+            self.assertEqual(extracted_link.read_text(encoding="utf-8"), "shared")
+            self.assertEqual(
+                os.stat(extracted_base).st_ino, os.stat(extracted_link).st_ino
+            )
+
+    def test_rejects_crafted_hardlink_escaping_extraction_directory(self):
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp_name:
+            root = Path(tmp_name)
+            outside = root / "outside.txt"
+            outside.write_text("outside", encoding="utf-8")
+            link = tarfile.TarInfo("data/sub/link.txt")
+            link.type = tarfile.LNKTYPE
+            link.linkname = "../outside.txt"
+            link.mode = 0o644
+            archive = make_custom_archive(root, [(link, None)], file_count=0, data_bytes=0)
+            with self.assertRaises(sb.ShelfBoxError):
+                sb.verify_archive(archive)
+            destination = root / "out"
+            with self.assertRaises(sb.ShelfBoxError):
+                sb.extract_archive(archive, destination)
+            self.assertFalse((destination / "data" / "sub" / "link.txt").exists())
+            self.assertEqual(outside.read_text(encoding="utf-8"), "outside")
+
     def test_prune_backups_keeps_newest_and_safety_archives(self):
         with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp_name:
             project = make_project(Path(tmp_name))
@@ -233,6 +355,64 @@ class ArchiveGuardTests(unittest.TestCase):
                 ],
             )
             self.assertTrue(safety.is_file())
+
+
+class UninstallFailureTests(unittest.TestCase):
+    def _project_with_backup(self, root: Path) -> sb.Project:
+        project = make_project(root)
+        project.backups_dir.mkdir(mode=0o700)
+        (project.backups_dir / "shelfbox-backup-test.tar.gz").write_bytes(b"backup")
+        return project
+
+    def test_compose_down_failure_reports_error_and_keeps_backups(self):
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp_name:
+            project = self._project_with_backup(Path(tmp_name))
+            failed = subprocess.CompletedProcess(
+                ["docker", "compose", "down"], 1, b"", b"compose down failed"
+            )
+            with mock.patch.object(sb, "compose", return_value=failed), mock.patch.object(
+                sb, "docker"
+            ) as docker_mock:
+                with self.assertRaises(sb.ShelfBoxError) as caught:
+                    sb.cmd_uninstall(
+                        project, argparse.Namespace(purge=True, yes=True)
+                    )
+            self.assertIn("cannot remove ShelfBox containers", str(caught.exception))
+            self.assertIn("compose down failed", str(caught.exception))
+            self.assertTrue((project.backups_dir / "shelfbox-backup-test.tar.gz").is_file())
+            docker_mock.assert_not_called()
+
+    def test_volume_resolution_failure_reports_error_and_keeps_backups(self):
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp_name:
+            project = self._project_with_backup(Path(tmp_name))
+            ok = subprocess.CompletedProcess(["docker", "compose", "down"], 0, b"", b"")
+            with mock.patch.object(sb, "compose", return_value=ok), mock.patch.object(
+                sb, "project_volume_name", side_effect=sb.ShelfBoxError("bad compose")
+            ):
+                with self.assertRaises(sb.ShelfBoxError) as caught:
+                    sb.cmd_uninstall(
+                        project, argparse.Namespace(purge=True, yes=True)
+                    )
+            self.assertIn("cannot resolve data volume for purge", str(caught.exception))
+            self.assertTrue((project.backups_dir / "shelfbox-backup-test.tar.gz").is_file())
+
+    def test_volume_remove_failure_reports_error_and_keeps_backups(self):
+        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp_name:
+            project = self._project_with_backup(Path(tmp_name))
+            ok = subprocess.CompletedProcess(["docker", "compose", "down"], 0, b"", b"")
+            failed_rm = subprocess.CompletedProcess(
+                ["docker", "volume", "rm"], 1, b"", b"volume is in use"
+            )
+            with mock.patch.object(sb, "compose", return_value=ok), mock.patch.object(
+                sb, "project_volume_name", return_value="test_volume"
+            ), mock.patch.object(sb, "docker", return_value=failed_rm):
+                with self.assertRaises(sb.ShelfBoxError) as caught:
+                    sb.cmd_uninstall(
+                        project, argparse.Namespace(purge=True, yes=True)
+                    )
+            self.assertIn("cannot remove volume test_volume", str(caught.exception))
+            self.assertIn("volume is in use", str(caught.exception))
+            self.assertTrue((project.backups_dir / "shelfbox-backup-test.tar.gz").is_file())
 
 
 class UpdateApplyAndRollbackTests(unittest.TestCase):

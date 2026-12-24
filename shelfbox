@@ -25,6 +25,7 @@ import tarfile
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -548,8 +549,10 @@ def verify_archive(archive: Path) -> dict[str, Any]:
                 if name in seen:
                     raise ShelfBoxError(f"archive member {name!r} appears twice")
                 seen.add(name)
-                if member.issym() or member.islnk():
-                    _check_link(name, member.linkname)
+                if member.issym():
+                    _check_link(name, member.linkname, hardlink=False)
+                elif member.islnk():
+                    _check_link(name, member.linkname, hardlink=True)
                 if not (member.isreg() or member.isdir() or member.issym() or member.islnk()):
                     raise ShelfBoxError(
                         f"archive member {name!r} has an unsupported type"
@@ -591,13 +594,30 @@ def _normalize_member(name: str) -> str:
     return cleaned
 
 
-def _check_link(name: str, linkname: str) -> None:
-    if linkname.startswith("/"):
+def _check_link(name: str, linkname: str, *, hardlink: bool = False) -> str:
+    """Validate a symlink or hard-link target and return its normalized path.
+
+    Symlink targets are relative to the member's directory. Tar hard-link
+    targets are archive-root-relative, so they must resolve inside the
+    extraction directory independently of the member's directory.
+    """
+
+    if not linkname or linkname.startswith("/"):
         raise ShelfBoxError(f"archive member {name!r} links outside the archive")
-    base = posixpath.dirname(name)
-    resolved = posixpath.normpath(posixpath.join(base, linkname))
+    if hardlink:
+        resolved = posixpath.normpath(linkname.replace("\\", "/"))
+        if resolved in (".", "..") or resolved.startswith("../") or resolved.startswith("/"):
+            raise ShelfBoxError(
+                f"archive hard link {name!r} escapes the extraction directory"
+            )
+    else:
+        base = posixpath.dirname(name)
+        resolved = posixpath.normpath(
+            posixpath.join(base, linkname.replace("\\", "/"))
+        )
     if resolved != DATA_PREFIX and not resolved.startswith(DATA_PREFIX + "/"):
         raise ShelfBoxError(f"archive member {name!r} links outside the data tree")
+    return resolved
 
 
 def extract_archive(archive: Path, destination: Path) -> tuple[Path, dict[str, Any]]:
@@ -607,7 +627,7 @@ def extract_archive(archive: Path, destination: Path) -> tuple[Path, dict[str, A
     data_root = destination / DATA_PREFIX
     data_root.mkdir(parents=True, exist_ok=True)
     seen: set[str] = set()
-    pending_links: list[tuple[tarfile.TarInfo, Path]] = []
+    pending_links: list[tuple[tarfile.TarInfo, Path, str]] = []
     dir_times: list[tuple[Path, float]] = []
     with tarfile.open(archive, "r:gz") as tar:
         for member in tar:
@@ -620,8 +640,11 @@ def extract_archive(archive: Path, destination: Path) -> tuple[Path, dict[str, A
                 raise ShelfBoxError(f"archive member {name!r} appears twice")
             seen.add(name)
             target = destination / name
-            if member.issym() or member.islnk():
-                _check_link(name, member.linkname)
+            link_target = ""
+            if member.issym():
+                _check_link(name, member.linkname, hardlink=False)
+            elif member.islnk():
+                link_target = _check_link(name, member.linkname, hardlink=True)
             parent = target.parent
             parent.mkdir(parents=True, exist_ok=True)
             for ancestor in [parent] + list(parent.parents):
@@ -641,7 +664,7 @@ def extract_archive(archive: Path, destination: Path) -> tuple[Path, dict[str, A
                 os.symlink(member.linkname, target)
                 dir_times.append((target, member.mtime))
             elif member.islnk():
-                pending_links.append((member, target))
+                pending_links.append((member, target, link_target))
             elif member.isreg():
                 source = tar.extractfile(member)
                 if source is None:
@@ -651,13 +674,19 @@ def extract_archive(archive: Path, destination: Path) -> tuple[Path, dict[str, A
                 os.chmod(target, member.mode & ~0o6000)
             else:
                 raise ShelfBoxError(f"archive member {name!r} has an unsupported type")
-    for member, target in pending_links:
-        source = destination / member.linkname
+    destination_root = destination.resolve()
+    for member, target, link_target in pending_links:
+        source = destination / link_target
         if not source.exists():
             raise ShelfBoxError(f"archive hard link {member.name!r} points at a missing member")
+        resolved_source = source.resolve()
+        if not resolved_source.is_relative_to(destination_root):
+            raise ShelfBoxError(
+                f"archive hard link {member.name!r} resolves outside the extraction directory"
+            )
         if target.exists():
             target.unlink()
-        os.link(source, target)
+        os.link(source, target, follow_symlinks=False)
     for path, mtime in sorted(dir_times, key=lambda item: len(str(item[0])), reverse=True):
         with contextlib.suppress(OSError, NotImplementedError):
             os.utime(path, (mtime, mtime), follow_symlinks=False)
@@ -797,7 +826,11 @@ def create_archive(
                         raise ShelfBoxError(f"hard link escapes data tree: {member.name!r}")
                     copied.linkname = f"{DATA_PREFIX}/{link}"
                 if member.issym():
-                    _check_link(f"{DATA_PREFIX}/{name}", member.linkname)
+                    _check_link(f"{DATA_PREFIX}/{name}", member.linkname, hardlink=False)
+                if member.islnk():
+                    _check_link(
+                        f"{DATA_PREFIX}/{name}", copied.linkname, hardlink=True
+                    )
                 if member.isreg():
                     source = raw_tar.extractfile(member)
                     if source is None:
@@ -993,9 +1026,9 @@ def run_restore(project: Project, archive: Path) -> dict[str, Any]:
 # -- update helpers --------------------------------------------------------
 
 
-def _fetch_registry_tags() -> dict[str, Any]:
+def _fetch_registry_page(url: str) -> dict[str, Any]:
     request = urllib.request.Request(
-        REGISTRY_TAGS_URL,
+        url,
         headers={"Accept": "application/json", "User-Agent": "shelfbox"},
     )
     try:
@@ -1008,11 +1041,35 @@ def _fetch_registry_tags() -> dict[str, Any]:
     return payload
 
 
+def _fetch_registry_tags() -> dict[str, Any]:
+    results: list[Any] = []
+    url = REGISTRY_TAGS_URL
+    seen: set[str] = set()
+    while url:
+        if url in seen:
+            raise ShelfBoxError("registry pagination loop detected")
+        if len(seen) >= 100:
+            raise ShelfBoxError("registry pagination exceeded 100 pages")
+        seen.add(url)
+        payload = _fetch_registry_page(url)
+        page_results = payload.get("results")
+        if not isinstance(page_results, list):
+            raise ShelfBoxError("unexpected registry response: missing tag results")
+        results.extend(page_results)
+        next_url = payload.get("next")
+        if next_url in (None, ""):
+            break
+        if not isinstance(next_url, str):
+            raise ShelfBoxError("unexpected registry response: invalid next page URL")
+        url = urllib.parse.urljoin(url, next_url)
+    return {"results": results}
+
+
 def select_latest_stable(payload: dict[str, Any]) -> dict[str, Any]:
     results = payload.get("results")
     if not isinstance(results, list):
         raise ShelfBoxError("unexpected registry response: missing tag results")
-    candidates: list[tuple[tuple[int, int, int], str, str, list[str]]] = []
+    candidates: list[tuple[str, tuple[int, int, int], str, str, list[str]]] = []
     for entry in results:
         if not isinstance(entry, dict):
             continue
@@ -1035,12 +1092,18 @@ def select_latest_stable(payload: dict[str, Any]) -> dict[str, Any]:
                     if os_name and architecture:
                         platforms.add(f"{os_name}/{architecture}")
         version = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
-        candidates.append((version, name, digest, sorted(platforms)))
+        last_updated = str(entry.get("last_updated") or "")
+        candidates.append((last_updated, version, name, digest, sorted(platforms)))
     if not candidates:
         raise ShelfBoxError(
             "no stable Hermes release with a digest was found in the registry response"
         )
-    _version, tag, digest, platforms = max(candidates, key=lambda item: item[0])
+    # Prefer actual release recency so legacy date-based tags (v2026.9.24) do
+    # not outrank newer semantic tags (v1.1.0); fall back to version ordering
+    # when the payload omits timestamps.
+    _updated, _version, tag, digest, platforms = max(
+        candidates, key=lambda item: (item[0], item[1])
+    )
     return {
         "tag": tag,
         "digest": digest,
@@ -1752,21 +1815,35 @@ def cmd_uninstall(project: Project, args: argparse.Namespace) -> int:
         if answer != "PURGE":
             raise ShelfBoxError("purge cancelled")
     if project.compose_file.is_file():
-        compose(project, "down", "--remove-orphans", timeout=300)
+        proc = compose(project, "down", "--remove-orphans", timeout=300)
+        if proc.returncode != 0:
+            raise ShelfBoxError(
+                f"cannot remove ShelfBox containers: {_tail(proc.stderr or proc.stdout)}"
+            )
     removed: list[str] = []
     if args.purge:
         try:
             volume = project_volume_name(project)
-        except ShelfBoxError:
-            volume = ""
-        if volume:
-            proc = docker(project, "volume", "rm", volume, timeout=120)
-            if proc.returncode == 0:
-                removed.append(f"volume {volume}")
-            else:
-                raise ShelfBoxError(f"cannot remove volume {volume}: {_tail(proc.stderr or proc.stdout)}")
+        except ShelfBoxError as exc:
+            raise ShelfBoxError(
+                f"cannot resolve data volume for purge: {exc}"
+            ) from exc
+        if not volume:
+            raise ShelfBoxError("cannot resolve data volume for purge")
+        proc = docker(project, "volume", "rm", volume, timeout=120)
+        if proc.returncode != 0:
+            raise ShelfBoxError(
+                f"cannot remove volume {volume}: {_tail(proc.stderr or proc.stdout)}"
+            )
+        removed.append(f"volume {volume}")
         if project.backups_dir.exists():
-            shutil.rmtree(project.backups_dir)
+            try:
+                shutil.rmtree(project.backups_dir)
+            except OSError as exc:
+                raise ShelfBoxError(
+                    f"volume {volume} was removed, but cannot remove backups "
+                    f"{project.backups_dir}: {exc}"
+                ) from exc
             removed.append(str(project.backups_dir))
         print("ShelfBox purged.")
     else:
