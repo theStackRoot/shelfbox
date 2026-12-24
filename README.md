@@ -2,9 +2,9 @@
 
 > Hermes Float Box (`hermes-float-box`) — one-command Hermes Agent deployment on Linux with Docker.
 
-**Status:** v0. Deploys the official Hermes Agent image with a loopback-only authenticated Webapp.
+**Status:** Phase 1. Deploys the official Hermes Agent image with a loopback-only authenticated Webapp, safe backup/restore, digest-pinned updates with rollback, and hardening/doctor checks.
 
-## What v0 does
+## What Shelfbox does
 
 - Uses the official `nousresearch/hermes-agent` image, pinned to `v1.0.8` by multi-arch digest.
 - Runs the gateway and Webapp at `http://127.0.0.1:9120` (configurable loopback port).
@@ -13,12 +13,15 @@
 - Creates a Webapp username and scrypt password hash, plus a persistent session-signing secret.
 - Re-running `install.sh` preserves existing data and credentials.
 - Leaves model provider and model selection to the Webapp onboarding flow.
+- Hardens the container by default: drops all capabilities except the minimal s6 set, disables privilege escalation, confines agent writes to `/opt/data`, disables YOLO mode, and caps memory/CPU/PIDs/open files and logs.
+- Adds `./shelfbox` for status, doctor checks, stopped-volume backups with checksum/manifest and retention, validated restore with safety copy and rollback, and digest-pinned updates (including latest-stable resolution) with automatic rollback.
 
 ## Requirements
 
 - Linux on `amd64` or `arm64`
 - Docker Engine with the Docker Compose v2+ plugin (`docker compose`)
 - `curl`
+- `python3` (for the `./shelfbox` day-2 CLI and tests)
 - A user allowed to run `docker` (member of the `docker` group, or equivalent access)
 - At least 1 GB RAM and 1 CPU; 2–4 GB RAM and 2 CPUs recommended
 - Outbound network access to pull the Hermes image on first install
@@ -74,7 +77,22 @@ tunnel with OAuth/LAN sign-in outside v0.
 
 ## Lifecycle
 
-Run from this directory:
+Use `./shelfbox` from the project directory:
+
+| Command | Purpose |
+|---|---|
+| `./shelfbox status` | image pin, container state/health, URL, volume, latest backup |
+| `./shelfbox doctor [--quiet]` | check hardening, container health/restarts, loopback-only port, logs `0700`, Webapp auth gate, backups, disk |
+| `./shelfbox logs [-f] [--tail N]` | show container logs |
+| `./shelfbox start` / `stop` / `restart` | control the service and verify health |
+| `./shelfbox backup [--note TEXT] [--keep N]` | stop, archive `/opt/data` with manifest + SHA-256 sidecar, prune old regular backups, restart and verify |
+| `./shelfbox restore <archive>` | validate archive, keep pre-restore safety copy, restore data, verify health, roll back on failure |
+| `./shelfbox update --check [--ref REF]` | read-only: compare current pin with explicit ref or newest stable official release |
+| `./shelfbox update --latest` | resolve newest stable official tag to multi-arch digest, pin it, back up, apply, verify, roll back on failure |
+| `./shelfbox update --apply <ref>` | apply an explicit digest-pinned official image |
+| `./shelfbox uninstall [--purge] [--yes]` | remove container/network; keep data volume/backups unless purged with typed confirmation |
+
+Direct Compose commands still work:
 
 ```bash
 docker compose logs -f hermes   # follow logs
@@ -85,30 +103,48 @@ docker compose down -v          # destructive: delete container and Hermes data 
 ```
 
 `docker compose down -v` deletes all Hermes state, including Webapp credentials, provider
-keys, sessions, and workspace data. There is no backup or rollback in v0.
+keys, sessions, and workspace data; use `./shelfbox backup` first. `./shelfbox backup` stops
+the service for consistency because Hermes state includes a SQLite database. Backups live
+under `./backups/` (`0700`; archives and sidecars `0600`) and contain secrets — treat them as
+sensitive. Keep the newest 7 regular backups by default (`--keep N`; `--keep 0` keeps all);
+pre-update and pre-restore safety archives are retained.
 
-For a manual image update, edit `HERMES_IMAGE` in `.env`, then run `./install.sh` again.
-Existing credentials and data are preserved, but v0 does not back up data or roll back a
-failed upgrade. Test upgrades before relying on them.
+Updates never follow a floating tag at runtime. `./shelfbox update --check` without `--ref`
+resolves the newest stable official `vX.Y.Z` release to a digest; `--latest` pins that exact
+digest before pulling, stops, takes a pre-update backup, rewrites `.env` (`HERMES_IMAGE`),
+recreates, verifies, and restores the old `.env` + image + data on failure. Existing
+installations are never moved to a new default pin unless you run the update. New installs
+keep using the digest pinned in `.env.example`/`compose.yaml`; bump those only after
+verifying a release.
 
 ## Scope and limitations
 
-v0 targets one local Linux host and one Shelfbox instance per directory:
+Phase 1 targets one local Linux host and one Shelfbox instance per directory:
 
 - No Docker auto-install, remote access, TLS, reverse proxy, or OAuth access.
-- No custom image, desktop app, backup/restore, automatic upgrade, or messaging bots.
+- No custom image, desktop app, systemd timers, automatic scheduled updates, or messaging bots.
 - No browser-based installer; the terminal installer is the entry point.
 - Each copied project directory is a separate Compose project and data volume. Use a
   distinct `.env` port for each instance.
 - The official image's first-run setup remains available through the Webapp. Advanced
   provider-related secrets belong in the Webapp or Hermes configuration, not `.env`.
+- Rollback restores the pre-update archive, so data written after a successful upgrade is
+  lost if you roll back manually later; take a fresh backup first.
 
 ## Tests
 
+Unit tests (no Docker needed) cover CLI helpers: image ref parsing, latest-stable tag
+selection, env atomic writes, compose hardening checks, archive checksum/manifest/path
+guards, backup pruning, update apply/rollback and restore rollback:
+
+```bash
+python3 -m unittest discover -s tests -p 'test_*.py' -v
+```
+
 `tests/smoke.sh` copies deployment files to a temporary run directory, tests fresh install,
 auth enforcement and sign-in, secret non-leakage, restart and Compose recreation persistence,
-installer reruns, and preflight failures. It needs Docker access plus `curl` and `python3`
-(the latter runs a temporary occupied-port listener).
+installer reruns, preflight failures, and Phase 1 CLI status/doctor/backup/restore/tamper/update-check.
+It needs Docker access plus `curl` and `python3`.
 
 ```bash
 SHELFBOX_TEST_ROOT=/home/ubuntu/docker tests/smoke.sh

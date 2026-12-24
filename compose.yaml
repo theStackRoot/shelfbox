@@ -8,6 +8,30 @@ services:
     volumes:
       - hermes-data:/opt/data
     shm_size: "1g"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - FOWNER
+      - DAC_OVERRIDE
+      - SETUID
+      - SETGID
+      - KILL
+    ulimits:
+      nofile:
+        soft: 4096
+        hard: 8192
+    deploy:
+      resources:
+        limits:
+          memory: 4g
+          cpus: "2.0"
+          pids: 512
+    environment:
+      HERMES_WRITE_SAFE_ROOT: "/opt/data"
+      HERMES_YOLO_MODE: "0"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9120/api/health"]
       interval: 15s

@@ -76,7 +76,8 @@ prepare_run() {
   cp "$PROJECT_ROOT/.env.example" "$dir/.env.example"
   cp "$PROJECT_ROOT/compose.yaml" "$dir/compose.yaml"
   cp "$PROJECT_ROOT/install.sh" "$dir/install.sh"
-  chmod +x "$dir/install.sh"
+  cp "$PROJECT_ROOT/shelfbox" "$dir/shelfbox"
+  chmod +x "$dir/install.sh" "$dir/shelfbox"
   sed -i "s/^HERMES_WEBAPP_PORT=.*/HERMES_WEBAPP_PORT=$port/" "$dir/.env.example"
 }
 
@@ -202,6 +203,76 @@ assert_eq "$code" "200" "Correct password login did not return 200."
 code=$(curl -sS --max-time 10 -o "$LOG_DIR/me.json" -w '%{http_code}' -b "$CURL_TMP/cookies.txt" "$BASE/api/auth/me" || true)
 assert_eq "$code" "200" "Authenticated session check did not return 200."
 pass "Webapp health, auth gate, rejection, and sign-in verified"
+
+# --- Phase 1: CLI status, doctor, backup, restore --------------------------
+
+if ! (cd "$RUN_DIR" && ./shelfbox status) >"$LOG_DIR/cli-status.log" 2>&1; then
+  cat "$LOG_DIR/cli-status.log" >&2
+  fail "shelfbox status failed."
+fi
+grep -Fq 'image pin' "$LOG_DIR/cli-status.log" || fail "status did not show the image pin."
+grep -Fq 'container   : running' "$LOG_DIR/cli-status.log" || fail "status did not show running container."
+
+if ! (cd "$RUN_DIR" && ./shelfbox doctor) >"$LOG_DIR/cli-doctor-fresh.log" 2>&1; then
+  cat "$LOG_DIR/cli-doctor-fresh.log" >&2
+  fail "shelfbox doctor failed after fresh install."
+fi
+grep -Fq '[PASS] container hardening' "$LOG_DIR/cli-doctor-fresh.log" || fail "doctor did not confirm container hardening."
+grep -Fq '[PASS] gateway container' "$LOG_DIR/cli-doctor-fresh.log" || fail "doctor did not confirm container."
+grep -Fq '0 failed' "$LOG_DIR/cli-doctor-fresh.log" || fail "doctor reported a failure after fresh install."
+pass "CLI status and doctor pass on fresh install"
+
+dc exec -T hermes sh -c 'printf "phase1-marker" > /opt/data/phase1-marker.txt'
+if ! (cd "$RUN_DIR" && ./shelfbox backup --note smoke) >"$LOG_DIR/cli-backup.log" 2>&1; then
+  cat "$LOG_DIR/cli-backup.log" >&2
+  fail "shelfbox backup failed."
+fi
+ARCHIVE=$(ls -1 "$RUN_DIR"/backups/shelfbox-backup-*.tar.gz | tail -n 1)
+assert_not_empty "$ARCHIVE" "Backup archive was not created."
+assert_eq "$(stat -c '%a' "$RUN_DIR/backups")" "700" "Backups directory mode is not 0700."
+assert_eq "$(stat -c '%a' "$ARCHIVE")" "600" "Backup archive mode is not 0600."
+assert_eq "$(stat -c '%a' "$ARCHIVE.sha256")" "600" "Backup checksum mode is not 0600."
+grep -Fq 'service restarted after the backup' "$LOG_DIR/cli-backup.log" || fail "Backup did not restart the service."
+
+dc exec -T hermes rm -f /opt/data/phase1-marker.txt
+if ! (cd "$RUN_DIR" && ./shelfbox restore "$ARCHIVE") >"$LOG_DIR/cli-restore.log" 2>&1; then
+  cat "$LOG_DIR/cli-restore.log" >&2
+  fail "shelfbox restore failed."
+fi
+MARKER=$(dc exec -T hermes cat /opt/data/phase1-marker.txt | tr -d '\r\n')
+assert_eq "$MARKER" "phase1-marker" "Restore did not bring the marker file back."
+code=$(curl -sS --max-time 10 -o "$LOG_DIR/cli-restore-health.json" -w '%{http_code}' "$BASE/api/health" || true)
+assert_eq "$code" "200" "Webapp health failed after restore."
+code=$(login_request "$TEST_PASSWORD" "$CURL_TMP/cookies-restore.txt" "$LOG_DIR/cli-restore-login.json" "$BASE")
+assert_eq "$code" "200" "Existing password did not work after restore."
+
+TAMPERED="$CURL_TMP/tampered.tar.gz"
+cp "$ARCHIVE" "$TAMPERED"
+printf '\377' | dd of="$TAMPERED" bs=1 seek=10 conv=notrunc status=none
+cp "$ARCHIVE.sha256" "$TAMPERED.sha256"
+dc exec -T hermes sh -c 'printf "must-survive" > /opt/data/tamper-sentinel.txt'
+if (cd "$RUN_DIR" && ./shelfbox restore "$TAMPERED") >"$LOG_DIR/cli-restore-tampered.log" 2>&1; then
+  fail "shelfbox restore accepted a tampered archive."
+fi
+grep -Fqi 'checksum' "$LOG_DIR/cli-restore-tampered.log" || fail "Tampered restore error was not a checksum error."
+SENTINEL=$(dc exec -T hermes cat /opt/data/tamper-sentinel.txt | tr -d '\r\n')
+assert_eq "$SENTINEL" "must-survive" "Tampered restore changed live data."
+dc exec -T hermes rm -f /opt/data/tamper-sentinel.txt
+pass "CLI backup/restore preserves data, modes, health, credentials, and refuses tamper"
+
+CURRENT_REF=$(sed -n 's/^HERMES_IMAGE=//p' "$RUN_DIR/.env" | tail -n 1)
+if ! (cd "$RUN_DIR" && ./shelfbox update --check --ref "$CURRENT_REF") >"$LOG_DIR/cli-update-check.log" 2>&1; then
+  cat "$LOG_DIR/cli-update-check.log" >&2
+  fail "shelfbox update --check failed."
+fi
+grep -Fq 'State       : current' "$LOG_DIR/cli-update-check.log" || fail "update --check did not report current pinned ref."
+pass "CLI update check is read-only and reports current pin"
+
+# Restore recreates the container, so refresh the ID before the next checks.
+CID=$(dc ps -q hermes | head -n 1)
+assert_not_empty "$CID" "Hermes container missing after CLI checks."
+assert_eq "$(docker inspect --format '{{.State.Status}}' "$CID")" "running" "Container is not running after CLI checks."
+assert_eq "$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$CID")" "healthy" "Container is not healthy after CLI checks."
 
 # --- Secret leakage checks -------------------------------------------------
 

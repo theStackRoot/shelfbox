@@ -1,0 +1,1852 @@
+#!/usr/bin/env python3
+"""ShelfBox day-2 CLI for the project-directory Docker Compose deployment.
+
+The installer in install.sh stays the installation entry point. This CLI adds
+safe backup/restore, digest-pinned updates with rollback, status and doctor
+checks around the existing Compose service and named Hermes data volume.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import hashlib
+import http.client
+import io
+import json
+import os
+import posixpath
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+DEFAULT_WEBAPP_PORT = 9120
+DEFAULT_BACKUP_KEEP = 7
+BACKUP_MAX_AGE_HOURS = 26
+MIN_DISK_BYTES = 2 * 1024**3
+RECOMMENDED_DISK_BYTES = 5 * 1024**3
+BACKUP_SCHEMA = 1
+MANIFEST_NAME = "manifest.json"
+DATA_PREFIX = "data"
+IMAGE_REPO = "nousresearch/hermes-agent"
+REGISTRY_TAGS_URL = (
+    f"https://hub.docker.com/v2/repositories/{IMAGE_REPO}/tags"
+    "?page_size=100&ordering=last_updated"
+)
+REF_RE = re.compile(
+    r"^(?P<repo>[a-z0-9]+(?:[._-][a-z0-9]+)*(?:/[a-z0-9]+(?:[._-][a-z0-9]+)*)*)"
+    r"(?::(?P<tag>[A-Za-z0-9_][A-Za-z0-9._-]{0,127}))?"
+    r"@sha256:(?P<digest>[0-9a-f]{64})$"
+)
+STABLE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+ENV_KEY_RE = re.compile(r"^(?P<key>[A-Za-z_][A-Za-z0-9_]*)\s*=(?P<value>.*)$")
+CHUNK = 1024 * 1024
+
+
+class ShelfBoxError(Exception):
+    """Fatal, actionable ShelfBox error."""
+
+
+@dataclass
+class Check:
+    name: str
+    ok: bool
+    detail: str = ""
+    warning: bool = False
+
+    @property
+    def status(self) -> str:
+        if not self.ok:
+            return "WARN" if self.warning else "FAIL"
+        return "PASS"
+
+
+@dataclass(frozen=True)
+class Project:
+    root: Path
+
+    @property
+    def env_file(self) -> Path:
+        return self.root / ".env"
+
+    @property
+    def compose_file(self) -> Path:
+        return self.root / "compose.yaml"
+
+    @property
+    def backups_dir(self) -> Path:
+        return self.root / "backups"
+
+
+# -- process and file helpers ---------------------------------------------
+
+
+def _decode(data: bytes | str | None) -> str:
+    if isinstance(data, bytes):
+        return data.decode("utf-8", "replace")
+    return data or ""
+
+
+def _tail(data: bytes | str | None) -> str:
+    lines = [line for line in _decode(data).strip().splitlines() if line.strip()]
+    return lines[-1] if lines else "unknown error"
+
+
+def run_cmd(
+    cmd: list[str],
+    *,
+    cwd: Path | None = None,
+    input_data: bytes | None = None,
+    timeout: float | None = None,
+    check: bool = False,
+) -> subprocess.CompletedProcess:
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd else None,
+            input=input_data,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+        )
+    except FileNotFoundError as exc:
+        raise ShelfBoxError(f"{cmd[0]} not found: {exc}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ShelfBoxError(f"{' '.join(cmd[:2])} timed out after {timeout}s") from exc
+    if check and proc.returncode != 0:
+        raise ShelfBoxError(f"{' '.join(cmd[:3])} failed: {_tail(proc.stderr or proc.stdout)}")
+    return proc
+
+
+def docker(project: Project, *args: str, timeout: float | None = 300) -> subprocess.CompletedProcess:
+    return run_cmd(
+        ["docker", *args],
+        cwd=project.root,
+        timeout=timeout,
+    )
+
+
+def compose(
+    project: Project,
+    *args: str,
+    input_data: bytes | None = None,
+    timeout: float | None = 600,
+) -> subprocess.CompletedProcess:
+    return run_cmd(
+        ["docker", "compose", *args],
+        cwd=project.root,
+        input_data=input_data,
+        timeout=timeout,
+    )
+
+
+def atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        with open(tmp, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+        try:
+            dir_fd = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        except OSError:
+            pass
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+
+
+def coerce_mode(path: Path, mode: int) -> None:
+    with contextlib.suppress(OSError):
+        os.chmod(path, mode)
+
+
+# -- .env and Compose helpers ---------------------------------------------
+
+
+def read_env_lines(project: Project) -> list[str]:
+    if not project.env_file.is_file():
+        return []
+    return project.env_file.read_text(encoding="utf-8").splitlines()
+
+
+def env_get(project: Project, key: str) -> str | None:
+    value = None
+    for raw in read_env_lines(project):
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :]
+        match = ENV_KEY_RE.match(line)
+        if not match or match.group("key") != key:
+            continue
+        value = match.group("value").strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+    return value
+
+
+def write_env_value(project: Project, key: str, value: str) -> None:
+    lines = read_env_lines(project)
+    out: list[str] = []
+    replaced = False
+    for raw in lines:
+        stripped = raw.strip()
+        candidate = stripped[len("export ") :] if stripped.startswith("export ") else stripped
+        match = ENV_KEY_RE.match(candidate) if "=" in candidate else None
+        if match and match.group("key") == key:
+            if not replaced:
+                out.append(f"{key}={value}")
+                replaced = True
+            continue
+        out.append(raw)
+    if not replaced:
+        out.append(f"{key}={value}")
+    atomic_write(project.env_file, "\n".join(out).rstrip("\n") + "\n", mode=0o600)
+
+
+def compose_config(project: Project) -> dict[str, Any]:
+    if not project.compose_file.is_file():
+        raise ShelfBoxError(f"missing compose file: {project.compose_file}")
+    proc = compose(project, "config", "--format", "json", timeout=60)
+    if proc.returncode != 0:
+        raise ShelfBoxError(
+            f"docker compose config failed: {_tail(proc.stderr or proc.stdout)}"
+        )
+    try:
+        payload = json.loads(proc.stdout.decode("utf-8"))
+    except ValueError as exc:
+        raise ShelfBoxError(f"cannot parse docker compose config: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ShelfBoxError("unexpected docker compose config output")
+    return payload
+
+
+def project_volume_name(project: Project) -> str:
+    payload = compose_config(project)
+    volumes = payload.get("volumes")
+    if not isinstance(volumes, dict):
+        raise ShelfBoxError("compose file has no volumes")
+    entry = volumes.get("hermes-data")
+    if isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry["name"]:
+        return entry["name"]
+    name = payload.get("name")
+    if isinstance(name, str) and name:
+        return f"{name}_hermes-data"
+    return "hermes-data"
+
+
+def current_image_ref(project: Project) -> str:
+    configured = env_get(project, "HERMES_IMAGE")
+    if configured:
+        return configured
+    if project.compose_file.is_file():
+        text = project.compose_file.read_text(encoding="utf-8")
+        match = re.search(
+            r"image:\s*\$\{HERMES_IMAGE:-(?P<default>[^}]+)\}", text
+        )
+        if match:
+            return match.group("default").strip().strip('"').strip("'")
+    return ""
+
+
+def webapp_port(project: Project) -> int:
+    raw = env_get(project, "HERMES_WEBAPP_PORT") or str(DEFAULT_WEBAPP_PORT)
+    try:
+        port = int(raw)
+    except ValueError as exc:
+        raise ShelfBoxError(f"HERMES_WEBAPP_PORT is not a number: {raw!r}") from exc
+    if not 1 <= port <= 65535:
+        raise ShelfBoxError(f"HERMES_WEBAPP_PORT is out of range: {raw!r}")
+    return port
+
+
+def parse_ref(ref: str) -> dict[str, str]:
+    match = REF_RE.match(ref.strip())
+    if not match:
+        raise ShelfBoxError(
+            f"invalid image reference {ref!r}: expected "
+            "repo[:tag]@sha256:<64 hex digest>"
+        )
+    repo = match.group("repo")
+    if repo != IMAGE_REPO:
+        raise ShelfBoxError(f"image repository {repo!r} is not the official {IMAGE_REPO!r}")
+    return {
+        "repo": repo,
+        "tag": match.group("tag") or "",
+        "digest": f"sha256:{match.group('digest')}",
+        "ref": ref.strip(),
+    }
+
+
+# -- container and health helpers -----------------------------------------
+
+
+def container_id(project: Project) -> str | None:
+    proc = compose(project, "ps", "-q", "hermes", timeout=60)
+    if proc.returncode != 0:
+        return None
+    lines = [line.strip() for line in _decode(proc.stdout).splitlines() if line.strip()]
+    return lines[0] if lines else None
+
+
+def container_details(project: Project) -> dict[str, Any]:
+    details: dict[str, Any] = {
+        "id": None,
+        "running": False,
+        "status": "missing",
+        "health": "",
+        "restarts": None,
+    }
+    cid = container_id(project)
+    if not cid:
+        return details
+    details["id"] = cid
+    proc = docker(
+        project,
+        "inspect",
+        "--format",
+        "{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}{{end}}|{{.RestartCount}}",
+        cid,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        return details
+    parts = _decode(proc.stdout).strip().split("|")
+    status = parts[0] if parts else "unknown"
+    details["status"] = status
+    details["running"] = status in ("running", "restarting")
+    details["health"] = parts[1].strip().lower() if len(parts) > 1 else ""
+    if len(parts) > 2:
+        with contextlib.suppress(ValueError):
+            details["restarts"] = int(parts[2].strip())
+    return details
+
+
+def http_get(port: int, path: str, timeout: float = 5.0) -> tuple[int, str]:
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    try:
+        conn.request("GET", path)
+        response = conn.getresponse()
+        body = response.read(65536).decode("utf-8", "replace")
+        return response.status, body
+    except (OSError, http.client.HTTPException) as exc:
+        return 0, str(exc)
+    finally:
+        conn.close()
+
+
+def runtime_checks_once(project: Project) -> list[Check]:
+    port = webapp_port(project)
+    results: list[Check] = []
+
+    status, body = http_get(port, "/api/health")
+    if status == 200:
+        ok = False
+        with contextlib.suppress(ValueError):
+            payload = json.loads(body)
+            ok = isinstance(payload, dict) and payload.get("ok") is True
+        if ok:
+            results.append(Check("webapp health", True, f"HTTP 200 http://127.0.0.1:{port}/api/health"))
+        else:
+            results.append(Check("webapp health", False, "unexpected /api/health response"))
+    else:
+        detail = f"HTTP {status}" if status else f"no answer: {body}"
+        results.append(Check("webapp health", False, detail))
+
+    status, body = http_get(port, "/api/status")
+    if status == 200:
+        auth_required = False
+        providers: list[str] = []
+        with contextlib.suppress(ValueError):
+            payload = json.loads(body)
+            if isinstance(payload, dict):
+                auth_required = payload.get("auth_required") is True
+                raw = payload.get("auth_providers")
+                if isinstance(raw, list):
+                    providers = [str(item) for item in raw]
+        if auth_required and "basic" in providers:
+            results.append(Check("webapp auth gate", True, "basic auth provider active"))
+        else:
+            results.append(
+                Check(
+                    "webapp auth gate",
+                    False,
+                    f"auth_required={auth_required!r}, providers={providers}",
+                )
+            )
+    else:
+        detail = f"HTTP {status}" if status else f"no answer: {body}"
+        results.append(Check("webapp auth gate", False, detail))
+
+    status, _ = http_get(port, "/api/auth/me")
+    if status == 401:
+        results.append(Check("webapp rejects anonymous access", True, "HTTP 401"))
+    elif status == 0:
+        results.append(Check("webapp rejects anonymous access", False, "no answer"))
+    else:
+        results.append(
+            Check(
+                "webapp rejects anonymous access",
+                False,
+                f"HTTP {status}: /api/auth/me answered without a session",
+            )
+        )
+    return results
+
+
+def verify_runtime(
+    project: Project, *, timeout: float = 180.0, interval: float = 2.0
+) -> list[Check]:
+    deadline = time.monotonic() + timeout
+    while True:
+        checks = runtime_checks_once(project)
+        if all(item.ok for item in checks):
+            return checks
+        if time.monotonic() >= deadline:
+            return checks
+        time.sleep(interval)
+
+
+def stop_service(project: Project, timeout: float = 120.0) -> None:
+    proc = compose(project, "stop", "hermes", timeout=180)
+    if proc.returncode != 0:
+        raise ShelfBoxError(f"cannot stop service: {_tail(proc.stderr or proc.stdout)}")
+    deadline = time.monotonic() + timeout
+    while container_details(project)["running"] and time.monotonic() < deadline:
+        time.sleep(0.5)
+    if container_details(project)["running"]:
+        raise ShelfBoxError("the service did not stop")
+
+
+def start_service(project: Project, *, recreate: bool = False) -> None:
+    args = ["up", "-d"]
+    if recreate:
+        args.append("--force-recreate")
+    proc = compose(project, *args, timeout=600)
+    if proc.returncode != 0:
+        raise ShelfBoxError(f"cannot start service: {_tail(proc.stderr or proc.stdout)}")
+
+
+def format_checks(checks: list[Check], quiet: bool = False) -> str:
+    lines = []
+    for item in checks:
+        if quiet and item.ok:
+            continue
+        if quiet and item.warning:
+            continue
+        lines.append(f"[{item.status}] {item.name}: {item.detail}")
+    return "\n".join(lines)
+
+
+# -- archive helpers -------------------------------------------------------
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(CHUNK), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def checksum_path(archive: Path) -> Path:
+    return archive.with_name(archive.name + ".sha256")
+
+
+def write_checksum(archive: Path) -> str:
+    digest = sha256_file(archive)
+    atomic_write(checksum_path(archive), f"{digest}  {archive.name}\n", mode=0o600)
+    return digest
+
+
+def read_checksum(archive: Path) -> str | None:
+    path = checksum_path(archive)
+    if not path.is_file():
+        return None
+    text = path.read_text(encoding="utf-8").strip()
+    if not text:
+        return None
+    return text.split()[0]
+
+
+def verify_checksum(archive: Path) -> str:
+    expected = read_checksum(archive)
+    if not expected:
+        raise ShelfBoxError(
+            f"missing checksum sidecar {checksum_path(archive)}: refusing archive"
+        )
+    actual = sha256_file(archive)
+    if actual != expected:
+        raise ShelfBoxError(
+            f"checksum mismatch for {archive}: expected {expected}, got {actual}"
+        )
+    return actual
+
+
+def _manifest_from_archive(archive: Path) -> dict[str, Any]:
+    try:
+        with tarfile.open(archive, "r:gz") as tar:
+            try:
+                member = tar.getmember(MANIFEST_NAME)
+            except KeyError as exc:
+                raise ShelfBoxError(f"{archive} has no {MANIFEST_NAME}: not a ShelfBox backup") from exc
+            handle = tar.extractfile(member)
+            if handle is None:
+                raise ShelfBoxError(f"{archive}: cannot read {MANIFEST_NAME}")
+            payload = json.loads(handle.read().decode("utf-8"))
+    except (tarfile.TarError, OSError, ValueError) as exc:
+        raise ShelfBoxError(f"cannot read archive {archive}: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ShelfBoxError(f"{archive}: malformed manifest")
+    if payload.get("schema") != BACKUP_SCHEMA:
+        raise ShelfBoxError(f"{archive}: unsupported backup schema {payload.get('schema')!r}")
+    if payload.get("product") != "shelfbox":
+        raise ShelfBoxError(f"{archive}: not a ShelfBox backup")
+    return payload
+
+
+def verify_archive(archive: Path) -> dict[str, Any]:
+    verify_checksum(archive)
+    manifest = _manifest_from_archive(archive)
+    expected_files = int(manifest.get("file_count", 0))
+    expected_bytes = int(manifest.get("data_bytes", 0))
+    file_count = 0
+    data_bytes = 0
+    seen: set[str] = set()
+    try:
+        with tarfile.open(archive, "r:gz") as tar:
+            for member in tar:
+                if member.name == MANIFEST_NAME:
+                    continue
+                name = _normalize_member(member.name)
+                if not name:
+                    continue
+                if not (name == DATA_PREFIX or name.startswith(DATA_PREFIX + "/")):
+                    raise ShelfBoxError(
+                        f"archive member {member.name!r} is outside the data tree"
+                    )
+                if name in seen:
+                    raise ShelfBoxError(f"archive member {name!r} appears twice")
+                seen.add(name)
+                if member.issym() or member.islnk():
+                    _check_link(name, member.linkname)
+                if not (member.isreg() or member.isdir() or member.issym() or member.islnk()):
+                    raise ShelfBoxError(
+                        f"archive member {name!r} has an unsupported type"
+                    )
+                if not member.isreg():
+                    continue
+                handle = tar.extractfile(member)
+                if handle is None:
+                    raise ShelfBoxError(f"{archive}: cannot read {member.name}")
+                size = 0
+                while True:
+                    block = handle.read(CHUNK)
+                    if not block:
+                        break
+                    size += len(block)
+                file_count += 1
+                data_bytes += size
+    except (tarfile.TarError, OSError) as exc:
+        raise ShelfBoxError(f"{archive}: cannot read archive: {exc}") from exc
+    if file_count != expected_files or data_bytes != expected_bytes:
+        raise ShelfBoxError(
+            f"{archive}: content does not match manifest "
+            f"({file_count} files/{data_bytes} bytes vs "
+            f"{expected_files} files/{expected_bytes} bytes)"
+        )
+    return manifest
+
+
+def _normalize_member(name: str) -> str:
+    cleaned = name.replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    if cleaned in ("", "."):
+        return ""
+    if cleaned.startswith("/"):
+        raise ShelfBoxError(f"archive member has an absolute path: {name!r}")
+    if ".." in cleaned.split("/"):
+        raise ShelfBoxError(f"archive member escapes the archive root: {name!r}")
+    return cleaned
+
+
+def _check_link(name: str, linkname: str) -> None:
+    if linkname.startswith("/"):
+        raise ShelfBoxError(f"archive member {name!r} links outside the archive")
+    base = posixpath.dirname(name)
+    resolved = posixpath.normpath(posixpath.join(base, linkname))
+    if resolved != DATA_PREFIX and not resolved.startswith(DATA_PREFIX + "/"):
+        raise ShelfBoxError(f"archive member {name!r} links outside the data tree")
+
+
+def extract_archive(archive: Path, destination: Path) -> tuple[Path, dict[str, Any]]:
+    verify_checksum(archive)
+    manifest = _manifest_from_archive(archive)
+    destination.mkdir(parents=True, exist_ok=True)
+    data_root = destination / DATA_PREFIX
+    data_root.mkdir(parents=True, exist_ok=True)
+    seen: set[str] = set()
+    pending_links: list[tuple[tarfile.TarInfo, Path]] = []
+    dir_times: list[tuple[Path, float]] = []
+    with tarfile.open(archive, "r:gz") as tar:
+        for member in tar:
+            name = _normalize_member(member.name)
+            if not name or name == MANIFEST_NAME:
+                continue
+            if not (name == DATA_PREFIX or name.startswith(DATA_PREFIX + "/")):
+                raise ShelfBoxError(f"archive member {member.name!r} is outside the data tree")
+            if name in seen:
+                raise ShelfBoxError(f"archive member {name!r} appears twice")
+            seen.add(name)
+            target = destination / name
+            if member.issym() or member.islnk():
+                _check_link(name, member.linkname)
+            parent = target.parent
+            parent.mkdir(parents=True, exist_ok=True)
+            for ancestor in [parent] + list(parent.parents):
+                if destination == ancestor:
+                    break
+                if ancestor.is_symlink():
+                    raise ShelfBoxError(
+                        f"archive member {name!r} would be written through a symlink"
+                    )
+            if member.isdir():
+                target.mkdir(parents=True, exist_ok=True)
+                os.chmod(target, member.mode & ~0o6000)
+                dir_times.append((target, member.mtime))
+            elif member.issym():
+                if target.is_symlink() or target.exists():
+                    target.unlink()
+                os.symlink(member.linkname, target)
+                dir_times.append((target, member.mtime))
+            elif member.islnk():
+                pending_links.append((member, target))
+            elif member.isreg():
+                source = tar.extractfile(member)
+                if source is None:
+                    raise ShelfBoxError(f"archive member {name!r} has no content")
+                with open(target, "wb") as handle:
+                    shutil.copyfileobj(source, handle, CHUNK)
+                os.chmod(target, member.mode & ~0o6000)
+            else:
+                raise ShelfBoxError(f"archive member {name!r} has an unsupported type")
+    for member, target in pending_links:
+        source = destination / member.linkname
+        if not source.exists():
+            raise ShelfBoxError(f"archive hard link {member.name!r} points at a missing member")
+        if target.exists():
+            target.unlink()
+        os.link(source, target)
+    for path, mtime in sorted(dir_times, key=lambda item: len(str(item[0])), reverse=True):
+        with contextlib.suppress(OSError, NotImplementedError):
+            os.utime(path, (mtime, mtime), follow_symlinks=False)
+    return data_root, manifest
+
+
+def _image_present(project: Project, ref: str) -> bool:
+    if not project:
+        return False
+    proc = docker(project, "image", "inspect", ref, "--format", "{{.Id}}", timeout=60)
+    return proc.returncode == 0
+
+
+def _pull_image(project: Project, ref: str) -> None:
+    proc = docker(project, "pull", ref, timeout=1800)
+    if proc.returncode != 0:
+        raise ShelfBoxError(f"cannot pull {ref}: {_tail(proc.stderr or proc.stdout)}")
+
+
+def create_archive(
+    project: Project,
+    kind: str,
+    *,
+    note: str = "",
+    image_ref: str = "",
+) -> Path:
+    """Archive the stopped Hermes volume with a manifest and checksum sidecar."""
+
+    project.backups_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(project.backups_dir, 0o700)
+    image = image_ref or current_image_ref(project)
+    if not image:
+        raise ShelfBoxError("cannot determine the Hermes image from .env")
+    if not _image_present(project, image):
+        _pull_image(project, image)
+    volume = project_volume_name(project)
+    if docker(project, "volume", "inspect", volume, timeout=60).returncode != 0:
+        raise ShelfBoxError(f"data volume {volume} does not exist")
+
+    timestamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    archive = project.backups_dir / f"shelfbox-{kind}-{timestamp}.tar.gz"
+    counter = 2
+    while archive.exists():
+        archive = project.backups_dir / f"shelfbox-{kind}-{timestamp}-{counter}.tar.gz"
+        counter += 1
+
+    raw_fd, raw_name = tempfile.mkstemp(
+        prefix=".raw-", suffix=".tar.gz", dir=str(project.backups_dir)
+    )
+    os.close(raw_fd)
+    raw_path = Path(raw_name)
+    os.chmod(raw_path, 0o600)
+    partial = archive.with_name(f".{archive.name}.partial")
+    try:
+        cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "--entrypoint",
+            "tar",
+            "-v",
+            f"{volume}:/src:ro",
+            image,
+            "-czf",
+            "-",
+            "-C",
+            "/src",
+            ".",
+        ]
+        with open(raw_path, "wb") as raw_handle:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(project.root),
+                stdout=raw_handle,
+                stderr=subprocess.PIPE,
+            )
+            _, stderr = proc.communicate(timeout=1800)
+        if proc.returncode != 0:
+            raise ShelfBoxError(
+                f"cannot archive data volume: {_tail(stderr)}"
+            )
+        file_count = 0
+        data_bytes = 0
+        with tarfile.open(raw_path, "r:gz") as raw_tar, tarfile.open(
+            partial, "w:gz", compresslevel=6
+        ) as out_tar:
+            members = []
+            for member in raw_tar:
+                name = _normalize_member(member.name)
+                if not name:
+                    continue
+                if not (
+                    member.isreg()
+                    or member.isdir()
+                    or member.issym()
+                    or member.islnk()
+                ):
+                    continue
+                if member.isreg():
+                    file_count += 1
+                    data_bytes += member.size
+                members.append((member, name))
+            manifest = {
+                "schema": BACKUP_SCHEMA,
+                "product": "shelfbox",
+                "kind": kind,
+                "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "image_ref": image,
+                "note": note,
+                "file_count": file_count,
+                "data_bytes": data_bytes,
+            }
+            payload = (
+                json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+            ).encode("utf-8")
+            info = tarfile.TarInfo(MANIFEST_NAME)
+            info.size = len(payload)
+            info.mode = 0o600
+            info.mtime = int(time.time())
+            out_tar.addfile(info, io.BytesIO(payload))
+            for member, name in members:
+                copied = tarfile.TarInfo(f"{DATA_PREFIX}/{name}")
+                copied.size = member.size
+                copied.mode = member.mode
+                copied.uid = member.uid
+                copied.gid = member.gid
+                copied.uname = member.uname
+                copied.gname = member.gname
+                copied.mtime = member.mtime
+                copied.type = member.type
+                copied.linkname = member.linkname
+                if member.islnk():
+                    link = member.linkname
+                    while link.startswith("./"):
+                        link = link[2:]
+                    if link.startswith("/") or ".." in link.split("/"):
+                        raise ShelfBoxError(f"hard link escapes data tree: {member.name!r}")
+                    copied.linkname = f"{DATA_PREFIX}/{link}"
+                if member.issym():
+                    _check_link(f"{DATA_PREFIX}/{name}", member.linkname)
+                if member.isreg():
+                    source = raw_tar.extractfile(member)
+                    if source is None:
+                        raise ShelfBoxError(f"cannot read member {member.name!r}")
+                    out_tar.addfile(copied, source)
+                else:
+                    out_tar.addfile(copied)
+        with open(partial, "rb") as handle:
+            os.fsync(handle.fileno())
+        os.chmod(partial, 0o600)
+        os.replace(partial, archive)
+    finally:
+        with contextlib.suppress(OSError):
+            raw_path.unlink()
+        with contextlib.suppress(OSError):
+            if partial.exists():
+                partial.unlink()
+
+    write_checksum(archive)
+    verify_archive(archive)
+    return archive
+
+
+def list_backup_archives(project: Project) -> list[Path]:
+    if not project.backups_dir.is_dir():
+        return []
+    return sorted(project.backups_dir.glob("shelfbox-backup-*.tar.gz"))
+
+
+def prune_backups(project: Project, keep: int) -> list[Path]:
+    if keep <= 0:
+        return []
+    archives = list_backup_archives(project)
+    if len(archives) <= keep:
+        return []
+    removed = archives[:-keep]
+    for archive in removed:
+        with contextlib.suppress(OSError):
+            archive.unlink()
+        sidecar = checksum_path(archive)
+        with contextlib.suppress(OSError):
+            sidecar.unlink()
+    return removed
+
+
+def load_volume_data(project: Project, archive: Path) -> None:
+    image = current_image_ref(project)
+    if not image:
+        raise ShelfBoxError("cannot determine the Hermes image from .env")
+    volume = project_volume_name(project)
+    with tempfile.TemporaryDirectory(prefix="shelfbox-restore-") as tmp:
+        data_root, _manifest = extract_archive(Path(archive), Path(tmp))
+        cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "-i",
+            "--entrypoint",
+            "sh",
+            "-v",
+            f"{volume}:/opt/data",
+            image,
+            "-c",
+            "set -eu; mkdir -p /opt/data; "
+            "find /opt/data -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; "
+            "tar xzf - -C /opt/data; "
+            "chown -R hermes:hermes /opt/data",
+        ]
+        err_file = tempfile.TemporaryFile()
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(project.root),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=err_file,
+            )
+            assert proc.stdin is not None
+            with tarfile.open(fileobj=proc.stdin, mode="w|gz") as tar:
+                for entry in sorted(data_root.iterdir(), key=lambda item: item.name):
+                    tar.add(str(entry), arcname=entry.name, recursive=True)
+            proc.stdin.close()
+            proc.wait(timeout=1800)
+            err_file.seek(0)
+            stderr = err_file.read()
+            if proc.returncode != 0:
+                raise ShelfBoxError(f"cannot load data into volume: {_tail(stderr)}")
+        finally:
+            err_file.close()
+
+
+def run_backup(
+    project: Project,
+    note: str = "",
+    keep: int = DEFAULT_BACKUP_KEEP,
+) -> dict[str, Any]:
+    if not project.compose_file.is_file():
+        raise ShelfBoxError(f"missing compose file: {project.compose_file}")
+    was_running = bool(container_details(project)["running"])
+    if was_running:
+        stop_service(project)
+    try:
+        archive = create_archive(project, "backup", note=note)
+    except Exception as exc:
+        if was_running:
+            with contextlib.suppress(Exception):
+                start_service(project)
+        raise ShelfBoxError(f"cannot create the backup archive: {exc}") from exc
+    pruned = prune_backups(project, keep)
+    restarted = False
+    warning = ""
+    if was_running:
+        try:
+            start_service(project)
+            restarted = True
+            checks = verify_runtime(project, timeout=90)
+            failed = [item for item in checks if not item.ok]
+            if failed:
+                warning = "; ".join(f"{item.name}: {item.detail}" for item in failed)
+        except Exception as exc:
+            raise ShelfBoxError(
+                f"the backup archive was written to {archive}, but the service "
+                f"could not be restarted: {exc}"
+            ) from exc
+    return {
+        "archive": archive,
+        "checksum": read_checksum(archive),
+        "restarted": restarted,
+        "warning": warning,
+        "pruned": [str(item) for item in pruned],
+    }
+
+
+def run_restore(project: Project, archive: Path) -> dict[str, Any]:
+    archive = Path(archive).expanduser()
+    if not archive.is_file():
+        raise ShelfBoxError(f"archive {archive} does not exist")
+    archive = archive.resolve()
+    manifest = verify_archive(archive)
+    was_running = bool(container_details(project)["running"])
+    if was_running or container_details(project)["running"]:
+        stop_service(project)
+    safety: Path | None = None
+    try:
+        safety = create_archive(project, "pre-restore")
+    except Exception as exc:
+        if was_running:
+            with contextlib.suppress(Exception):
+                start_service(project)
+        raise ShelfBoxError(f"cannot take pre-restore safety backup: {exc}") from exc
+
+    try:
+        load_volume_data(project, archive)
+        start_service(project, recreate=True)
+        checks = verify_runtime(project, timeout=180)
+        failed = [item for item in checks if not item.ok]
+        if failed:
+            details = "; ".join(f"{item.name}: {item.detail}" for item in failed)
+            raise ShelfBoxError(f"restored instance is not healthy: {details}")
+    except Exception as exc:
+        notes: list[str] = []
+        with contextlib.suppress(Exception):
+            compose(project, "stop", "hermes", timeout=180)
+        try:
+            load_volume_data(project, safety)
+            notes.append("previous data put back")
+        except Exception as rollback_exc:
+            notes.append(f"putting previous data back failed: {rollback_exc}")
+        if was_running:
+            try:
+                start_service(project, recreate=True)
+                checks = verify_runtime(project, timeout=120)
+                if all(item.ok for item in checks):
+                    notes.append("previous service started again")
+                else:
+                    notes.append("previous service did not become healthy")
+            except Exception as restart_exc:
+                notes.append(f"previous service could not be restarted: {restart_exc}")
+        else:
+            with contextlib.suppress(Exception):
+                compose(project, "stop", "hermes", timeout=180)
+            notes.append("restored service stopped again")
+        outcome = "; ".join(notes) if notes else "no data was changed"
+        raise ShelfBoxError(f"restore failed: {exc}; {outcome}") from exc
+
+    return {
+        "manifest": manifest,
+        "safety": safety,
+        "restarted": True,
+    }
+
+
+# -- update helpers --------------------------------------------------------
+
+
+def _fetch_registry_tags() -> dict[str, Any]:
+    request = urllib.request.Request(
+        REGISTRY_TAGS_URL,
+        headers={"Accept": "application/json", "User-Agent": "shelfbox"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except (OSError, ValueError, urllib.error.URLError) as exc:
+        raise ShelfBoxError(f"cannot read stable Hermes releases from the registry: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise ShelfBoxError("unexpected registry response: not a JSON object")
+    return payload
+
+
+def select_latest_stable(payload: dict[str, Any]) -> dict[str, Any]:
+    results = payload.get("results")
+    if not isinstance(results, list):
+        raise ShelfBoxError("unexpected registry response: missing tag results")
+    candidates: list[tuple[tuple[int, int, int], str, str, list[str]]] = []
+    for entry in results:
+        if not isinstance(entry, dict):
+            continue
+        name = str(entry.get("name", ""))
+        match = STABLE_TAG_RE.fullmatch(name)
+        if not match:
+            continue
+        digest = str(entry.get("digest") or "")
+        if not DIGEST_RE.fullmatch(digest):
+            continue
+        platforms: set[str] = set()
+        images = entry.get("images")
+        if isinstance(images, list):
+            for image in images:
+                if not isinstance(image, dict):
+                    continue
+                os_name = image.get("os")
+                architecture = image.get("architecture")
+                if isinstance(os_name, str) and isinstance(architecture, str):
+                    if os_name and architecture:
+                        platforms.add(f"{os_name}/{architecture}")
+        version = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+        candidates.append((version, name, digest, sorted(platforms)))
+    if not candidates:
+        raise ShelfBoxError(
+            "no stable Hermes release with a digest was found in the registry response"
+        )
+    _version, tag, digest, platforms = max(candidates, key=lambda item: item[0])
+    return {
+        "tag": tag,
+        "digest": digest,
+        "ref": f"{IMAGE_REPO}:{tag}@{digest}",
+        "platforms": platforms,
+    }
+
+
+def latest_stable_release() -> dict[str, Any]:
+    return select_latest_stable(_fetch_registry_tags())
+
+
+def _platform_of(entry: dict[str, Any]) -> str | None:
+    platform = entry.get("platform")
+    if not isinstance(platform, dict):
+        descriptor = entry.get("Descriptor")
+        if isinstance(descriptor, dict):
+            platform = descriptor.get("platform")
+    if not isinstance(platform, dict):
+        os_name = entry.get("os")
+        architecture = entry.get("architecture")
+        if isinstance(os_name, str) and isinstance(architecture, str):
+            return f"{os_name}/{architecture}" if os_name and architecture else None
+        return None
+    os_name = str(platform.get("os", ""))
+    architecture = str(platform.get("architecture", ""))
+    if os_name and architecture:
+        return f"{os_name}/{architecture}"
+    return None
+
+
+def remote_platforms(project: Project, ref: str) -> set[str]:
+    proc = docker(project, "manifest", "inspect", "--verbose", ref, timeout=180)
+    if proc.returncode != 0:
+        raise ShelfBoxError(
+            f"cannot read the registry manifest of {ref}: {_tail(proc.stderr or proc.stdout)}"
+        )
+    try:
+        payload = json.loads(proc.stdout.decode("utf-8"))
+    except ValueError as exc:
+        raise ShelfBoxError(f"cannot read the manifest of {ref}: {exc}") from exc
+    entries: list[dict[str, Any]] = []
+    if isinstance(payload, list):
+        entries = [item for item in payload if isinstance(item, dict)]
+    elif isinstance(payload, dict):
+        manifests = payload.get("manifests")
+        if isinstance(manifests, list):
+            entries.extend(item for item in manifests if isinstance(item, dict))
+        entries.append(payload)
+    platforms: set[str] = set()
+    for entry in entries:
+        platform = _platform_of(entry)
+        if platform:
+            platforms.add(platform)
+    return platforms
+
+
+def host_platform() -> str:
+    machine = os.uname().machine.lower()
+    if machine in ("x86_64", "amd64"):
+        return "linux/amd64"
+    if machine in ("aarch64", "arm64"):
+        return "linux/arm64"
+    raise ShelfBoxError(f"unsupported architecture: {machine}")
+
+
+def ensure_target_runs_here(project: Project, ref: str) -> str | None:
+    try:
+        platforms = remote_platforms(project, ref)
+    except ShelfBoxError as exc:
+        return f"the registry manifest of {ref} could not be read ({exc})"
+    if not platforms:
+        return None
+    host = host_platform()
+    if host not in platforms:
+        raise ShelfBoxError(
+            f"{ref} does not serve {host}; it serves {', '.join(sorted(platforms))}. "
+            "Refusing to switch."
+        )
+    return None
+
+
+def update_check(project: Project, ref: str | None = None) -> dict[str, Any]:
+    current = current_image_ref(project)
+    try:
+        current_parsed = parse_ref(current)
+        current_ref = current_parsed["ref"]
+    except ShelfBoxError as exc:
+        return {
+            "current": current or "unset",
+            "target": None,
+            "state": "unavailable",
+            "detail": f"current image pin is invalid: {exc}",
+            "platforms": [],
+        }
+    result: dict[str, Any] = {
+        "current": current_ref,
+        "target": None,
+        "state": "current",
+        "detail": "",
+        "platforms": [],
+    }
+    if not _image_present(project, current_ref):
+        result["detail"] = (
+            f"the pinned image {current_ref} is not present locally; run setup or "
+            "`./shelfbox update --apply <ref>`"
+        )
+    target = ref
+    if not target:
+        try:
+            target = latest_stable_release()["ref"]
+        except ShelfBoxError as exc:
+            result["state"] = "unavailable"
+            result["detail"] = (
+                (result["detail"] + "; " if result["detail"] else "")
+                + f"latest stable lookup failed: {exc}"
+            )
+            return result
+    parsed = parse_ref(target)
+    result["target"] = parsed["ref"]
+    if parsed["digest"] == current_parsed["digest"]:
+        result["state"] = "current"
+        result["detail"] = f"{parsed['ref']} is already pinned"
+        return result
+    result["state"] = "available"
+    try:
+        platforms = remote_platforms(project, parsed["ref"])
+    except ShelfBoxError as exc:
+        result["state"] = "unavailable"
+        result["detail"] = str(exc)
+        return result
+    result["platforms"] = sorted(platforms)
+    host = host_platform()
+    if platforms and host not in platforms:
+        result["state"] = "unavailable"
+        result["detail"] = (
+            f"{parsed['ref']} does not serve {host} "
+            f"(it serves {', '.join(sorted(platforms))})"
+        )
+        return result
+    result["detail"] = f"{parsed['ref']} is available for {host}"
+    return result
+
+
+def _rollback_update(
+    project: Project,
+    archive: Path,
+    current_ref: str,
+    old_env_bytes: bytes,
+) -> dict[str, Any]:
+    errors: list[str] = []
+    service_ok = False
+    data_restored = False
+
+    def fail(step: str, exc: BaseException) -> None:
+        errors.append(f"{step}: {exc}")
+
+    try:
+        tmp = project.env_file.with_name(f".{project.env_file.name}.rollback.tmp")
+        tmp.write_bytes(old_env_bytes)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, project.env_file)
+    except Exception as exc:  # noqa: BLE001
+        fail("restore .env", exc)
+
+    try:
+        compose(project, "stop", "hermes", timeout=180)
+    except Exception as exc:  # noqa: BLE001
+        fail("stop failed container", exc)
+
+    try:
+        load_volume_data(project, archive)
+        data_restored = True
+    except Exception as exc:  # noqa: BLE001
+        fail(f"restore data from {archive}", exc)
+
+    try:
+        start_service(project, recreate=True)
+        checks = verify_runtime(project, timeout=120)
+        failed = [item for item in checks if not item.ok]
+        if failed:
+            details = "; ".join(f"{item.name}: {item.detail}" for item in failed)
+            raise ShelfBoxError(f"previous container is not healthy: {details}")
+        service_ok = True
+    except Exception as exc:  # noqa: BLE001
+        fail(f"restart previous image {current_ref}", exc)
+
+    return {
+        "ok": data_restored and service_ok and not errors,
+        "errors": errors,
+        "data_restored": data_restored,
+        "service_ok": service_ok,
+    }
+
+
+def apply_update(project: Project, ref: str) -> dict[str, Any]:
+    parsed = parse_ref(ref)
+    current = current_image_ref(project)
+    current_parsed = parse_ref(current)
+    if parsed["digest"] == current_parsed["digest"]:
+        return {"changed": False, "ref": current_parsed["ref"]}
+    if not _image_present(project, current_parsed["ref"]):
+        _pull_image(project, current_parsed["ref"])
+    warning = ensure_target_runs_here(project, parsed["ref"])
+    if warning:
+        print(f"shelfbox: warning: {warning}", file=sys.stderr)
+    _pull_image(project, parsed["ref"])
+    if not _image_present(project, parsed["ref"]):
+        raise ShelfBoxError(f"the image {parsed['ref']} is not available after the pull")
+
+    was_running = bool(container_details(project)["running"])
+    try:
+        if was_running:
+            stop_service(project)
+        else:
+            compose(project, "stop", "hermes", timeout=180)
+    except Exception as exc:
+        if was_running:
+            with contextlib.suppress(Exception):
+                start_service(project)
+        raise ShelfBoxError(f"cannot stop service before update: {exc}") from exc
+
+    old_env_bytes = project.env_file.read_bytes() if project.env_file.is_file() else b""
+    old_mode = stat.S_IMODE(project.env_file.stat().st_mode) if project.env_file.is_file() else 0o600
+    try:
+        archive = create_archive(
+            project, "pre-update", image_ref=current_parsed["ref"]
+        )
+    except Exception as exc:
+        if was_running:
+            with contextlib.suppress(Exception):
+                start_service(project)
+        raise ShelfBoxError(f"cannot create pre-update backup: {exc}") from exc
+
+    try:
+        write_env_value(project, "HERMES_IMAGE", parsed["ref"])
+        start_service(project, recreate=True)
+        checks = verify_runtime(project, timeout=120)
+        failed = [item for item in checks if not item.ok]
+        if failed:
+            details = "; ".join(f"{item.name}: {item.detail}" for item in failed)
+            raise ShelfBoxError(f"the new container is not healthy: {details}")
+    except BaseException as exc:  # noqa: BLE001 - rollback on every failure
+        try:
+            rollback = _rollback_update(
+                project, archive, current_parsed["ref"], old_env_bytes
+            )
+        except BaseException as rollback_exc:  # noqa: BLE001
+            rollback = {"ok": False, "errors": [f"rollback aborted: {rollback_exc!r}"]}
+        message = f"update to {parsed['ref']} failed: {exc}"
+        if rollback["ok"]:
+            message += f"; rolled back to {current_parsed['ref']}"
+        else:
+            details = "; ".join(rollback.get("errors") or ["previous service did not recover"])
+            message += f"; rollback to {current_parsed['ref']} failed: {details}"
+        message += f"; pre-update archive: {archive}"
+        if isinstance(exc, Exception):
+            raise ShelfBoxError(message) from exc
+        exc.add_note(message)
+        raise
+    if old_mode != 0o600:
+        coerce_mode(project.env_file, 0o600)
+    return {
+        "changed": True,
+        "ref": parsed["ref"],
+        "previous": current_parsed["ref"],
+        "archive": archive,
+    }
+
+
+# -- doctor / status -------------------------------------------------------
+
+
+def hardening_problems(project: Project) -> list[str]:
+    if not project.compose_file.is_file():
+        return ["compose.yaml is missing"]
+    text = project.compose_file.read_text(encoding="utf-8")
+    required = {
+        "no-new-privileges": "no-new-privileges:true",
+        "capability drop": "cap_drop:",
+        "write-safe root": "HERMES_WRITE_SAFE_ROOT",
+        "YOLO disabled": "HERMES_YOLO_MODE",
+        "resource limits": "pids:",
+        "log limits": "logging:",
+        "healthcheck": "healthcheck:",
+    }
+    missing = [label for label, needle in required.items() if needle not in text]
+    forbidden = []
+    for needle, label in (
+        ("privileged: true", "privileged"),
+        ("privileged:true", "privileged"),
+        ("network_mode: host", "host network mode"),
+        ("/var/run/docker.sock", "Docker socket mount"),
+        ("docker.sock", "Docker socket mount"),
+    ):
+        if needle in text:
+            forbidden.append(label)
+    problems = []
+    if missing:
+        problems.append("missing " + ", ".join(missing))
+    if forbidden:
+        problems.append("forbidden " + ", ".join(sorted(set(forbidden))))
+    return problems
+
+
+def doctor(project: Project, *, quiet: bool = False) -> list[Check]:
+    results: list[Check] = []
+    if project.env_file.is_file():
+        mode = stat.S_IMODE(project.env_file.stat().st_mode)
+        if mode & 0o077:
+            results.append(Check(".env permissions", False, f"mode {mode:04o}; expected 0600"))
+        else:
+            results.append(Check(".env permissions", True, f"mode {mode:04o}"))
+    else:
+        results.append(Check(".env permissions", False, "missing .env; run ./install.sh"))
+
+    current = current_image_ref(project)
+    try:
+        parse_ref(current)
+    except ShelfBoxError as exc:
+        results.append(Check("image pin", False, str(exc)))
+    else:
+        results.append(Check("image pin", True, f"{current} (digest pinned)"))
+
+    problems = hardening_problems(project)
+    if problems:
+        results.append(Check("container hardening", False, "; ".join(problems)))
+    else:
+        results.append(
+            Check(
+                "container hardening",
+                True,
+                "caps dropped, no-new-privileges, write-safe root, YOLO off, limits, logging",
+            )
+        )
+
+    try:
+        free = shutil.disk_usage(project.root).free
+    except OSError as exc:
+        results.append(Check("disk space", False, f"cannot stat {project.root}: {exc}"))
+    else:
+        if free < MIN_DISK_BYTES:
+            results.append(
+                Check(
+                    "disk space",
+                    False,
+                    f"{free // 1024**3} GiB free is below the {MIN_DISK_BYTES // 1024**3} GiB minimum",
+                )
+            )
+        elif free < RECOMMENDED_DISK_BYTES:
+            results.append(
+                Check(
+                    "disk space",
+                    True,
+                    f"{free // 1024**3} GiB free: enough, but 5 GiB or more is safer",
+                    warning=True,
+                )
+            )
+        else:
+            results.append(Check("disk space", True, f"{free // 1024**3} GiB free"))
+
+    if not shutil.which("docker"):
+        results.append(Check("docker engine", False, "docker is not installed"))
+    else:
+        version = docker(project, "--version", timeout=30)
+        if version.returncode == 0:
+            results.append(
+                Check("docker engine", True, _decode(version.stdout).strip() or "docker")
+            )
+        else:
+            results.append(Check("docker engine", False, "docker --version failed"))
+        compose_version = compose(project, "version", timeout=30)
+        if compose_version.returncode != 0:
+            results.append(Check("docker compose", False, "Compose v2 is not available"))
+        else:
+            results.append(Check("docker compose", True, _decode(compose_version.stdout).strip()))
+
+    details = container_details(project)
+    results.append(
+        Check(
+            "gateway container",
+            bool(details["running"]),
+            "running"
+            if details["running"]
+            else f"not running (state {details['status']}); start it with: ./shelfbox start",
+        )
+    )
+    if details["running"]:
+        health = str(details.get("health") or "").lower()
+        if health == "unhealthy":
+            results.append(Check("container health", False, f"health {health}"))
+        elif health == "starting":
+            results.append(Check("container health", True, f"health {health}", warning=True))
+        elif health:
+            results.append(Check("container health", True, f"health {health}"))
+        restarts = details.get("restarts")
+        if restarts is not None:
+            if restarts > 0:
+                results.append(
+                    Check(
+                        "container restarts",
+                        False,
+                        f"container restarted {restarts} time(s) after crashes; check logs",
+                    )
+                )
+            else:
+                results.append(Check("container restarts", True, "0"))
+
+        cid = details["id"]
+        proc = docker(project, "port", cid, timeout=30)
+        if proc.returncode == 0:
+            lines = [
+                line.strip()
+                for line in _decode(proc.stdout).splitlines()
+                if line.strip()
+            ]
+            if not lines:
+                results.append(Check("published ports", False, "no published ports"))
+            else:
+                exposed = [
+                    line
+                    for line in lines
+                    if "-> 127.0.0.1:" not in line
+                ]
+                if exposed:
+                    results.append(
+                        Check(
+                            "published ports",
+                            False,
+                            "non-loopback mapping: " + ", ".join(exposed),
+                        )
+                    )
+                else:
+                    results.append(
+                        Check("published ports", True, ", ".join(lines))
+                    )
+        else:
+            results.append(Check("published ports", False, "docker port failed"))
+
+        logs_check = docker(
+            project,
+            "exec",
+            cid,
+            "stat",
+            "-c",
+            "%a %U:%G",
+            "/opt/data/logs",
+            timeout=30,
+        )
+        if logs_check.returncode == 0:
+            value = _decode(logs_check.stdout).strip()
+            if value == "700 hermes:hermes":
+                results.append(Check("logs directory", True, value))
+            else:
+                results.append(
+                    Check(
+                        "logs directory",
+                        False,
+                        f"{value}; expected 700 hermes:hermes",
+                    )
+                )
+        else:
+            results.append(
+                Check(
+                    "logs directory",
+                    False,
+                    f"cannot stat /opt/data/logs: {_tail(logs_check.stderr or logs_check.stdout)}",
+                )
+            )
+
+        results.extend(runtime_checks_once(project))
+    else:
+        results.append(Check("webapp health", False, "service not running"))
+
+    backups_dir = project.backups_dir
+    if not backups_dir.is_dir():
+        results.append(
+            Check(
+                "backups directory",
+                True,
+                "no backups yet (run: ./shelfbox backup)",
+                warning=True,
+            )
+        )
+        results.append(
+            Check(
+                "latest backup",
+                True,
+                "no backup yet (run: ./shelfbox backup)",
+                warning=True,
+            )
+        )
+    else:
+        mode = stat.S_IMODE(backups_dir.stat().st_mode)
+        if mode & 0o077:
+            results.append(
+                Check(
+                    "backups directory",
+                    False,
+                    f"mode {mode:04o}; it holds secrets: chmod 700 {backups_dir}",
+                )
+            )
+        else:
+            results.append(Check("backups directory", True, f"mode {mode:04o}"))
+        archives = list_backup_archives(project)
+        if not archives:
+            results.append(
+                Check(
+                    "latest backup",
+                    True,
+                    "no backup yet (run: ./shelfbox backup)",
+                    warning=True,
+                )
+            )
+        else:
+            latest = archives[-1]
+            sidecar = checksum_path(latest)
+            if not sidecar.is_file():
+                results.append(
+                    Check("latest backup checksum", False, f"missing sidecar {sidecar}")
+                )
+            else:
+                results.append(
+                    Check("latest backup checksum", True, f"{latest.name} + .sha256")
+                )
+            age_hours = (time.time() - latest.stat().st_mtime) / 3600
+            if age_hours > BACKUP_MAX_AGE_HOURS:
+                results.append(
+                    Check(
+                        "latest backup age",
+                        False,
+                        f"{latest.name} is {age_hours:.1f} h old (limit {BACKUP_MAX_AGE_HOURS} h): take a backup",
+                    )
+                )
+            else:
+                results.append(
+                    Check("latest backup age", True, f"{latest.name} is {age_hours:.1f} h old")
+                )
+    return results
+
+
+def status(project: Project) -> int:
+    if not project.env_file.is_file() and not project.compose_file.is_file():
+        print(f"ShelfBox is not installed at {project.root}.")
+        return 0
+    current = current_image_ref(project)
+    print("ShelfBox status")
+    print(f"  project     : {project.root}")
+    try:
+        print(f"  image pin   : {current or 'unset'}")
+        parse_ref(current)
+    except ShelfBoxError as exc:
+        print(f"  image pin   : broken ({exc})")
+    details = container_details(project)
+    container = details["status"]
+    if details["health"]:
+        container += f" ({details['health']})"
+    print(f"  container   : {container}")
+    try:
+        port = webapp_port(project)
+        print(f"  webapp      : http://127.0.0.1:{port} (sign-in required)")
+    except ShelfBoxError as exc:
+        print(f"  webapp      : invalid port ({exc})")
+    try:
+        print(f"  volume      : {project_volume_name(project)}")
+    except ShelfBoxError as exc:
+        print(f"  volume      : unknown ({exc})")
+    archives = list_backup_archives(project)
+    latest = archives[-1].name if archives else "none"
+    print(f"  backups     : {project.backups_dir} ({len(archives)} archives, latest {latest})")
+    return 0
+
+
+# -- CLI -------------------------------------------------------------------
+
+
+def cmd_status(project: Project, args: argparse.Namespace) -> int:
+    del args
+    return status(project)
+
+
+def cmd_doctor(project: Project, args: argparse.Namespace) -> int:
+    results = doctor(project, quiet=args.quiet)
+    output = format_checks(results, quiet=args.quiet)
+    if output:
+        print(output)
+    failures = [item for item in results if not item.ok and not item.warning]
+    warnings = [item for item in results if item.warning]
+    if not args.quiet:
+        print()
+        print(
+            f"{len(results) - len(failures) - len(warnings)} passed, "
+            f"{len(warnings)} warnings, {len(failures)} failed"
+        )
+    return 1 if failures else 0
+
+
+def cmd_logs(project: Project, args: argparse.Namespace) -> int:
+    extra: list[str] = []
+    if args.tail is not None:
+        extra += ["--tail", str(args.tail)]
+    if args.follow:
+        extra.append("--follow")
+    cmd = ["docker", "compose", *("logs", *extra)]
+    if args.follow:
+        try:
+            return subprocess.call(cmd, cwd=str(project.root))
+        except OSError as exc:
+            raise ShelfBoxError(f"cannot follow logs: {exc}") from exc
+    proc = compose(project, "logs", *extra)
+    sys.stdout.write(_decode(proc.stdout))
+    sys.stderr.write(_decode(proc.stderr))
+    return proc.returncode
+
+
+def cmd_start(project: Project, args: argparse.Namespace) -> int:
+    del args
+    if not project.compose_file.is_file():
+        raise ShelfBoxError(f"missing compose file: {project.compose_file}")
+    start_service(project)
+    checks = verify_runtime(project)
+    failed = [item for item in checks if not item.ok]
+    if failed:
+        details = "; ".join(f"{item.name}: {item.detail}" for item in failed)
+        raise ShelfBoxError(f"service did not become healthy: {details}")
+    print("ShelfBox is running.")
+    return 0
+
+
+def cmd_stop(project: Project, args: argparse.Namespace) -> int:
+    del args
+    stop_service(project)
+    print("ShelfBox is stopped.")
+    return 0
+
+
+def cmd_restart(project: Project, args: argparse.Namespace) -> int:
+    del args
+    proc = compose(project, "restart", "hermes")
+    if proc.returncode != 0:
+        raise ShelfBoxError(f"cannot restart service: {_tail(proc.stderr or proc.stdout)}")
+    checks = verify_runtime(project)
+    failed = [item for item in checks if not item.ok]
+    if failed:
+        details = "; ".join(f"{item.name}: {item.detail}" for item in failed)
+        raise ShelfBoxError(f"service did not become healthy: {details}")
+    print("ShelfBox restarted.")
+    return 0
+
+
+def cmd_backup(project: Project, args: argparse.Namespace) -> int:
+    keep = args.keep if args.keep is not None else DEFAULT_BACKUP_KEEP
+    if keep < 0:
+        raise ShelfBoxError("--keep must be a non-negative integer")
+    result = run_backup(project, args.note or "", keep=keep)
+    print(f"Backup written to {result['archive']}")
+    print(f"  sha256: {result['checksum']}")
+    if result.get("pruned"):
+        print(f"  pruned: {len(result['pruned'])} older backup archive(s)")
+    if result["restarted"]:
+        print("  service restarted after the backup")
+    if result["warning"]:
+        print(f"  warning: {result['warning']}")
+    return 0
+
+
+def cmd_restore(project: Project, args: argparse.Namespace) -> int:
+    result = run_restore(project, Path(args.archive))
+    manifest = result["manifest"]
+    print(f"Restored {args.archive}")
+    print(f"  backup taken: {manifest.get('created_at', '')} ({manifest.get('file_count', 0)} files)")
+    if result.get("safety"):
+        print(f"  safety copy : {result['safety']}")
+    print(f"  service     : {'restarted' if result['restarted'] else 'started'}")
+    return 0
+
+
+def cmd_update(project: Project, args: argparse.Namespace) -> int:
+    if args.latest or args.apply:
+        target = args.apply
+        if args.latest:
+            target = latest_stable_release()["ref"]
+        result = apply_update(project, target)
+        if not result["changed"]:
+            print(f"Already pinned to {result['ref']}.")
+            return 0
+        print(f"Updated to {result['ref']}")
+        print(f"  previous image   : {result['previous']}")
+        print(f"  pre-update backup: {result['archive']}")
+        return 0
+    result = update_check(project, args.ref)
+    print(f"Current pin : {result['current']}")
+    if result["target"]:
+        print(f"Target      : {result['target']}")
+    print(f"State       : {result['state']}")
+    if result["detail"]:
+        print(f"Detail      : {result['detail']}")
+    if result["platforms"]:
+        print(f"Platforms   : {', '.join(result['platforms'])}")
+    return 0
+
+
+def cmd_uninstall(project: Project, args: argparse.Namespace) -> int:
+    if args.purge and not args.yes:
+        if not sys.stdin.isatty():
+            raise ShelfBoxError("purging deletes data and backups; re-run with --yes")
+        print("This deletes the Hermes data volume and local backups for good.")
+        answer = input("Type PURGE to confirm: ").strip()
+        if answer != "PURGE":
+            raise ShelfBoxError("purge cancelled")
+    if project.compose_file.is_file():
+        compose(project, "down", "--remove-orphans", timeout=300)
+    removed: list[str] = []
+    if args.purge:
+        try:
+            volume = project_volume_name(project)
+        except ShelfBoxError:
+            volume = ""
+        if volume:
+            proc = docker(project, "volume", "rm", volume, timeout=120)
+            if proc.returncode == 0:
+                removed.append(f"volume {volume}")
+            else:
+                raise ShelfBoxError(f"cannot remove volume {volume}: {_tail(proc.stderr or proc.stdout)}")
+        if project.backups_dir.exists():
+            shutil.rmtree(project.backups_dir)
+            removed.append(str(project.backups_dir))
+        print("ShelfBox purged.")
+    else:
+        print("ShelfBox runtime removed; data volume and backups kept.")
+    for item in removed:
+        print(f"  removed: {item}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="shelfbox",
+        description="Operate the local ShelfBox Hermes deployment.",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    status_parser = sub.add_parser("status", help="show deployment status")
+    status_parser.set_defaults(func=cmd_status)
+
+    doctor_parser = sub.add_parser("doctor", help="check deployment, hardening, exposure, backups")
+    doctor_parser.add_argument("--quiet", action="store_true", help="show failures only")
+    doctor_parser.set_defaults(func=cmd_doctor)
+
+    logs_parser = sub.add_parser("logs", help="show container logs")
+    logs_parser.add_argument("-f", "--follow", action="store_true")
+    logs_parser.add_argument("--tail", type=int)
+    logs_parser.set_defaults(func=cmd_logs)
+
+    start_parser = sub.add_parser("start", help="start the service")
+    start_parser.set_defaults(func=cmd_start)
+    stop_parser = sub.add_parser("stop", help="stop the service")
+    stop_parser.set_defaults(func=cmd_stop)
+    restart_parser = sub.add_parser("restart", help="restart the service")
+    restart_parser.set_defaults(func=cmd_restart)
+
+    backup_parser = sub.add_parser("backup", help="archive the stopped data volume")
+    backup_parser.add_argument("--note", help="note in backup manifest")
+    backup_parser.add_argument(
+        "--keep",
+        type=int,
+        default=None,
+        help="keep this many regular backup archives (default: 7; 0 keeps all)",
+    )
+    backup_parser.set_defaults(func=cmd_backup)
+
+    restore_parser = sub.add_parser("restore", help="restore a backup archive")
+    restore_parser.add_argument("archive", help="path to archive")
+    restore_parser.set_defaults(func=cmd_restore)
+
+    update_parser = sub.add_parser("update", help="check, apply, or latest-update Hermes")
+    update_parser.add_argument("--check", action="store_true", help="read-only check (default)")
+    update_parser.add_argument("--ref", help="digest-pinned target to check")
+    update_parser.add_argument("--apply", help="digest-pinned image reference to apply")
+    update_parser.add_argument(
+        "--latest",
+        action="store_true",
+        help="resolve newest stable official release, pin it, and apply",
+    )
+    update_parser.set_defaults(func=cmd_update)
+
+    uninstall_parser = sub.add_parser("uninstall", help="remove runtime, keep data unless purged")
+    uninstall_parser.add_argument("--purge", action="store_true")
+    uninstall_parser.add_argument("--yes", action="store_true")
+    uninstall_parser.set_defaults(func=cmd_uninstall)
+    return parser
+
+
+def main(argv: list[str] | None = None, project: Project | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    proj = project or Project(Path(__file__).resolve().parent)
+    try:
+        return args.func(proj, args)
+    except ShelfBoxError as exc:
+        print(f"shelfbox: error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("shelfbox: cancelled", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
