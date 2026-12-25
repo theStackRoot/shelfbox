@@ -201,7 +201,7 @@ class RefAndUpdateSelectionTests(unittest.TestCase):
         self.assertIn("page=2", fetch.call_args_list[1].args[0])
 
     def test_update_check_latest_is_read_only_and_reports_target(self):
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp_name:
+        with tempfile.TemporaryDirectory() as tmp_name:
             project = make_project(Path(tmp_name))
             env_before = project.env_file.read_bytes()
             with mock.patch.object(
@@ -216,7 +216,7 @@ class RefAndUpdateSelectionTests(unittest.TestCase):
             self.assertEqual(project.env_file.read_bytes(), env_before)
 
     def test_update_check_handles_registry_failure(self):
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp_name:
+        with tempfile.TemporaryDirectory() as tmp_name:
             project = make_project(Path(tmp_name))
             env_before = project.env_file.read_bytes()
             with mock.patch.object(
@@ -230,7 +230,7 @@ class RefAndUpdateSelectionTests(unittest.TestCase):
 
 class EnvAndHardeningTests(unittest.TestCase):
     def test_write_env_value_preserves_lines_and_mode(self):
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp_name:
+        with tempfile.TemporaryDirectory() as tmp_name:
             project = make_project(Path(tmp_name))
             sb.write_env_value(project, "HERMES_IMAGE", NEW_REF)
             text = project.env_file.read_text(encoding="utf-8")
@@ -241,7 +241,7 @@ class EnvAndHardeningTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(project.env_file.stat().st_mode), 0o600)
 
     def test_hardening_problems_on_repo_compose_and_edit(self):
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp_name:
+        with tempfile.TemporaryDirectory() as tmp_name:
             project = make_project(Path(tmp_name))
             self.assertEqual(sb.hardening_problems(project), [])
             compose = project.compose_file
@@ -255,7 +255,7 @@ class EnvAndHardeningTests(unittest.TestCase):
 
 class ArchiveGuardTests(unittest.TestCase):
     def test_verify_and_extract_valid_archive(self):
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp_name:
+        with tempfile.TemporaryDirectory() as tmp_name:
             root = Path(tmp_name)
             archive = make_archive(root, [("data/keep.txt", b"payload")])
             manifest = sb.verify_archive(archive)
@@ -264,7 +264,7 @@ class ArchiveGuardTests(unittest.TestCase):
             self.assertEqual((data_root / "keep.txt").read_text(encoding="utf-8"), "payload")
 
     def test_missing_checksum_and_tamper_are_refused(self):
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp_name:
+        with tempfile.TemporaryDirectory() as tmp_name:
             root = Path(tmp_name)
             archive = make_archive(root, [("data/keep.txt", b"payload")])
             (archive.with_name(archive.name + ".sha256")).unlink()
@@ -280,23 +280,21 @@ class ArchiveGuardTests(unittest.TestCase):
 
     def test_extract_rejects_traversal_absolute_and_duplicate(self):
         for bad_name in ("data/../escape", "/abs/escape", "outside.txt"):
-            with self.subTest(name=bad_name), tempfile.TemporaryDirectory(
-                dir="/tmp/opencode"
-            ) as tmp_name:
+            with self.subTest(name=bad_name), tempfile.TemporaryDirectory() as tmp_name:
                 root = Path(tmp_name)
                 archive = make_archive(root, [(bad_name, b"evil")])
                 with self.assertRaises(sb.ShelfBoxError):
                     sb.extract_archive(archive, root / "out")
                 self.assertFalse((root / "escape").exists())
 
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp_name:
+        with tempfile.TemporaryDirectory() as tmp_name:
             root = Path(tmp_name)
             archive = make_archive(root, [("data/dup", b"one"), ("data/dup", b"two")])
             with self.assertRaises(sb.ShelfBoxError):
                 sb.extract_archive(archive, root / "out")
 
     def test_extract_accepts_root_relative_hardlink_target(self):
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp_name:
+        with tempfile.TemporaryDirectory() as tmp_name:
             root = Path(tmp_name)
             base = tarfile.TarInfo("data/base.txt")
             base.type = tarfile.REGTYPE
@@ -317,7 +315,7 @@ class ArchiveGuardTests(unittest.TestCase):
             )
 
     def test_rejects_crafted_hardlink_escaping_extraction_directory(self):
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp_name:
+        with tempfile.TemporaryDirectory() as tmp_name:
             root = Path(tmp_name)
             outside = root / "outside.txt"
             outside.write_text("outside", encoding="utf-8")
@@ -335,7 +333,7 @@ class ArchiveGuardTests(unittest.TestCase):
             self.assertEqual(outside.read_text(encoding="utf-8"), "outside")
 
     def test_prune_backups_keeps_newest_and_safety_archives(self):
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp_name:
+        with tempfile.TemporaryDirectory() as tmp_name:
             project = make_project(Path(tmp_name))
             project.backups_dir.mkdir(mode=0o700)
             for stamp in ("20260101T000000Z", "20260102T000000Z", "20260103T000000Z"):
@@ -365,7 +363,7 @@ class UninstallFailureTests(unittest.TestCase):
         return project
 
     def test_compose_down_failure_reports_error_and_keeps_backups(self):
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp_name:
+        with tempfile.TemporaryDirectory() as tmp_name:
             project = self._project_with_backup(Path(tmp_name))
             failed = subprocess.CompletedProcess(
                 ["docker", "compose", "down"], 1, b"", b"compose down failed"
@@ -383,7 +381,7 @@ class UninstallFailureTests(unittest.TestCase):
             docker_mock.assert_not_called()
 
     def test_volume_resolution_failure_reports_error_and_keeps_backups(self):
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp_name:
+        with tempfile.TemporaryDirectory() as tmp_name:
             project = self._project_with_backup(Path(tmp_name))
             ok = subprocess.CompletedProcess(["docker", "compose", "down"], 0, b"", b"")
             with mock.patch.object(sb, "compose", return_value=ok), mock.patch.object(
@@ -397,7 +395,7 @@ class UninstallFailureTests(unittest.TestCase):
             self.assertTrue((project.backups_dir / "shelfbox-backup-test.tar.gz").is_file())
 
     def test_volume_remove_failure_reports_error_and_keeps_backups(self):
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp_name:
+        with tempfile.TemporaryDirectory() as tmp_name:
             project = self._project_with_backup(Path(tmp_name))
             ok = subprocess.CompletedProcess(["docker", "compose", "down"], 0, b"", b"")
             failed_rm = subprocess.CompletedProcess(
@@ -417,7 +415,7 @@ class UninstallFailureTests(unittest.TestCase):
 
 class UpdateApplyAndRollbackTests(unittest.TestCase):
     def test_apply_update_writes_new_pin_after_health(self):
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp_name:
+        with tempfile.TemporaryDirectory() as tmp_name:
             project = make_project(Path(tmp_name))
             ok = [sb.Check("webapp health", True, "ok")]
             with mock.patch.object(sb, "_image_present", return_value=True), \
@@ -437,7 +435,7 @@ class UpdateApplyAndRollbackTests(unittest.TestCase):
             self.assertEqual(result["previous"], OLD_REF)
 
     def test_failed_apply_rolls_back_env_and_data(self):
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp_name:
+        with tempfile.TemporaryDirectory() as tmp_name:
             project = make_project(Path(tmp_name))
             env_before = project.env_file.read_bytes()
             bad = [sb.Check("webapp health", False, "broken")]
@@ -467,7 +465,7 @@ class UpdateApplyAndRollbackTests(unittest.TestCase):
             self.assertEqual(len(restored), 1)
 
     def test_restore_failure_puts_previous_data_back(self):
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as tmp_name:
+        with tempfile.TemporaryDirectory() as tmp_name:
             project = make_project(Path(tmp_name))
             archive = project.root / "backup.tar.gz"
             archive.write_bytes(b"archive")
