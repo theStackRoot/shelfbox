@@ -6,3 +6,6 @@
 # Runtime files
 *.log
 .DS_Store
+backups/
+__pycache__/
+*.pyc
