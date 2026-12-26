@@ -1,0 +1,53 @@
+# Opt-in Caddy HTTPS reverse proxy profile.
+# Activated by ./shelfbox remote caddy via COMPOSE_FILE in .env.
+services:
+  hermes:
+    networks:
+      default: {}
+      edge:
+        ipv4_address: ${SHELBOX_HERMES_EDGE_IP:-172.30.0.3}
+
+  caddy:
+    image: ${SHELBOX_CADDY_IMAGE:-caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0}
+    restart: unless-stopped
+    depends_on:
+      hermes:
+        condition: service_started
+    user: "${SHELBOX_HOST_UID:-1000}:${SHELBOX_HOST_GID:-1000}"
+    read_only: true
+    tmpfs:
+      - /tmp
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./.shelbox/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./.shelbox/caddy/tls:/etc/caddy/tls:ro
+      - ./.shelbox/caddy/data:/data
+      - ./.shelbox/caddy/config:/config
+    environment:
+      HOME: /config
+      XDG_CONFIG_HOME: /config
+      XDG_DATA_HOME: /data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    networks:
+      default: {}
+      edge:
+        ipv4_address: ${SHELBOX_PROXY_EDGE_IP:-172.30.0.2}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+networks:
+  edge:
+    internal: true
+    ipam:
+      config:
+        - subnet: ${SHELBOX_EDGE_SUBNET:-172.30.0.0/24}

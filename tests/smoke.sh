@@ -75,6 +75,8 @@ prepare_run() {
   mkdir -p "$dir"
   cp "$PROJECT_ROOT/.env.example" "$dir/.env.example"
   cp "$PROJECT_ROOT/compose.yaml" "$dir/compose.yaml"
+  cp "$PROJECT_ROOT/compose.caddy.yaml" "$dir/compose.caddy.yaml"
+  cp "$PROJECT_ROOT/compose.tailscale.yaml" "$dir/compose.tailscale.yaml"
   cp "$PROJECT_ROOT/install.sh" "$dir/install.sh"
   cp "$PROJECT_ROOT/shelfbox" "$dir/shelfbox"
   chmod +x "$dir/install.sh" "$dir/shelfbox"
@@ -357,6 +359,141 @@ assert_eq "$code" "200" "Existing password did not work after partial config rep
 assert_eq "$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/opt/data"}}{{.Name}}{{end}}{{end}}' "$CID")" "$VOLUME_NAME" "Data volume changed after partial repair."
 assert_eq "$(dc exec -T hermes stat -c '%a %U:%G' /opt/data/logs)" "700 hermes:hermes" "Logs directory permissions changed after partial repair."
 pass "Partial configuration repair preserves credentials, session, and data volume"
+
+# --- Phase 2: provider switching, secret non-leakage, optional remote ----
+
+OIDC_SECRET="OidcSmokeSecret-${RUN_ID}!"
+if ! (cd "$RUN_DIR" && printf '%s\n' "$OIDC_SECRET" | ./shelfbox provider set self-hosted \
+      --issuer https://idp.example.invalid/realms/hermes --client-id smoke-client \
+      --client-secret-stdin) >"$LOG_DIR/provider-selfhosted.log" 2>&1; then
+  cat "$LOG_DIR/provider-selfhosted.log" >&2
+  fail "provider set self-hosted failed."
+fi
+grep -Fq 'Provider set to self-hosted.' "$LOG_DIR/provider-selfhosted.log" || fail "Provider switch did not report self-hosted."
+code=$(curl -sS --max-time 10 -o "$LOG_DIR/status-selfhosted.json" -w '%{http_code}' "$BASE/api/status" || true)
+assert_eq "$code" "200" "/api/status failed after provider switch."
+python3 - "$LOG_DIR/status-selfhosted.json" <<'PY'
+import json, sys
+payload = json.load(open(sys.argv[1]))
+assert payload.get("auth_required") is True, payload
+assert payload.get("auth_providers") == ["self-hosted"], payload
+PY
+code=$(curl -sS --max-time 10 -o "$LOG_DIR/unauth-selfhosted.json" -w '%{http_code}' "$BASE/api/auth/me" || true)
+assert_eq "$code" "401" "Unauthenticated /api/auth/me did not return 401 with self-hosted OIDC."
+code=$(login_request "$TEST_PASSWORD" "$CURL_TMP/cookies-basic-disabled.txt" "$LOG_DIR/login-basic-disabled.json" "$BASE")
+[ "$code" != "200" ] || fail "Basic password login still succeeded after switching to self-hosted."
+if ! (cd "$RUN_DIR" && ./shelfbox doctor) >"$LOG_DIR/cli-doctor-selfhosted.log" 2>&1; then
+  cat "$LOG_DIR/cli-doctor-selfhosted.log" >&2
+  fail "shelfbox doctor failed with self-hosted provider."
+fi
+grep -Fq '0 failed' "$LOG_DIR/cli-doctor-selfhosted.log" || fail "doctor reported a failure with self-hosted provider."
+(cd "$RUN_DIR" && ./shelfbox status) >"$LOG_DIR/cli-status-selfhosted.log" 2>&1
+grep -Fq 'provider    : self-hosted' "$LOG_DIR/cli-status-selfhosted.log" || fail "status did not show self-hosted provider."
+if secret_in_tree "$RUN_DIR" "$OIDC_SECRET"; then fail "OIDC client secret found in deployment files."; fi
+(cd "$RUN_DIR" && docker compose config) >"$LOG_DIR/compose-config-selfhosted.yaml" 2>&1
+if secret_in_file "$LOG_DIR/compose-config-selfhosted.yaml" "$OIDC_SECRET"; then fail "OIDC client secret found in compose config."; fi
+CID=$(dc ps -q hermes | head -n 1)
+docker inspect "$CID" >"$LOG_DIR/container-inspect-selfhosted.json"
+if secret_in_file "$LOG_DIR/container-inspect-selfhosted.json" "$OIDC_SECRET"; then fail "OIDC client secret found in container inspect output."; fi
+dc logs --no-color hermes >"$LOG_DIR/container-selfhosted.log" 2>&1
+if secret_in_file "$LOG_DIR/container-selfhosted.log" "$OIDC_SECRET"; then fail "OIDC client secret found in container logs."; fi
+secret_state=$(printf '%s\n' "$OIDC_SECRET" | dc exec -T hermes python3 -c \
+  'import pathlib,stat,sys; s=sys.stdin.readline().rstrip("\n"); p=pathlib.Path("/opt/data/.env"); print("present" if s in p.read_text(encoding="utf-8") else "missing", oct(stat.S_IMODE(p.stat().st_mode)))' | tr -d '\r')
+assert_eq "$secret_state" "present 0o600" "OIDC secret was not stored privately in Hermes volume .env."
+pass "Self-hosted OIDC provider active; secret stored 0600 in volume and absent from files, compose, inspect, logs"
+
+if ! (cd "$RUN_DIR" && ./shelfbox provider set basic) >"$LOG_DIR/provider-basic.log" 2>&1; then
+  cat "$LOG_DIR/provider-basic.log" >&2
+  fail "Switching back to basic provider failed."
+fi
+code=$(curl -sS --max-time 10 -o "$LOG_DIR/status-basic-again.json" -w '%{http_code}' "$BASE/api/status" || true)
+assert_eq "$code" "200" "/api/status failed after restoring basic provider."
+python3 - "$LOG_DIR/status-basic-again.json" <<'PY'
+import json, sys
+payload = json.load(open(sys.argv[1]))
+assert payload.get("auth_required") is True, payload
+assert payload.get("auth_providers") == ["basic"], payload
+PY
+code=$(login_request "$TEST_PASSWORD" "$CURL_TMP/cookies-basic-again.txt" "$LOG_DIR/login-basic-again.json" "$BASE")
+assert_eq "$code" "200" "Existing basic password no longer works after restoring basic provider."
+secret_after=$(printf '%s\n' "$OIDC_SECRET" | dc exec -T hermes python3 -c \
+  'import pathlib,sys; s=sys.stdin.readline().rstrip("\n"); p=pathlib.Path("/opt/data/.env"); print("present" if p.is_file() and s in p.read_text(encoding="utf-8") else "missing")' | tr -d '\r')
+assert_eq "$secret_after" "missing" "OIDC secret was not removed when switching back to basic."
+if ! (cd "$RUN_DIR" && ./shelfbox doctor) >"$LOG_DIR/cli-doctor-basic-again.log" 2>&1; then
+  cat "$LOG_DIR/cli-doctor-basic-again.log" >&2
+  fail "shelfbox doctor failed after restoring basic provider."
+fi
+pass "Basic provider restored, OIDC secret cleared, existing password preserved"
+
+if [ "${SHELFBOX_SMOKE_REMOTE:-0}" = "1" ]; then
+  if python3 - <<'PY'
+import ipaddress
+from pathlib import Path
+busy = set()
+for name in ("/proc/net/tcp", "/proc/net/tcp6"):
+    try:
+        lines = Path(name).read_text().splitlines()[1:]
+    except OSError:
+        continue
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 4 or parts[3] != "0A":
+            continue
+        port = int(parts[1].split(":")[1], 16)
+        if port in (80, 443):
+            busy.add(port)
+raise SystemExit(1 if busy else 0)
+PY
+  then
+    if ! (cd "$RUN_DIR" && ./shelfbox provider set self-hosted \
+          --issuer https://idp.example.invalid/realms/hermes --client-id smoke-client) \
+          >"$LOG_DIR/provider-remote.log" 2>&1; then
+      cat "$LOG_DIR/provider-remote.log" >&2
+      fail "Could not configure provider for remote smoke test."
+    fi
+    if ! (cd "$RUN_DIR" && ./shelfbox remote caddy --domain shelfbox.test --tls internal) \
+          >"$LOG_DIR/remote-caddy.log" 2>&1; then
+      cat "$LOG_DIR/remote-caddy.log" >&2
+      fail "remote caddy setup failed."
+    fi
+    code=$(curl -ksS --max-time 10 --resolve shelfbox.test:443:127.0.0.1 \
+      -o "$LOG_DIR/caddy-health.json" -w '%{http_code}' https://shelfbox.test/api/health || true)
+    assert_eq "$code" "200" "Caddy HTTPS health check failed."
+    code=$(curl -ksS --max-time 10 --resolve shelfbox.test:443:127.0.0.1 \
+      -o "$LOG_DIR/caddy-status.json" -w '%{http_code}' https://shelfbox.test/api/status || true)
+    assert_eq "$code" "200" "Caddy HTTPS status check failed."
+    python3 - "$LOG_DIR/caddy-status.json" <<'PY'
+import json, sys
+payload = json.load(open(sys.argv[1]))
+assert payload.get("auth_required") is True, payload
+assert payload.get("auth_providers") == ["self-hosted"], payload
+PY
+    code=$(curl -ksS --max-time 10 --resolve shelfbox.test:443:127.0.0.1 \
+      -o /dev/null -w '%{http_code}' https://shelfbox.test/api/auth/me || true)
+    assert_eq "$code" "401" "Caddy HTTPS did not reject anonymous /api/auth/me."
+    if ! (cd "$RUN_DIR" && ./shelfbox doctor) >"$LOG_DIR/cli-doctor-caddy.log" 2>&1; then
+      cat "$LOG_DIR/cli-doctor-caddy.log" >&2
+      fail "doctor failed in Caddy mode."
+    fi
+    grep -Fq '0 failed' "$LOG_DIR/cli-doctor-caddy.log" || fail "doctor reported a failure in Caddy mode."
+    assert_eq "$(stat -c '%a' "$RUN_DIR/.shelbox")" "700" ".shelbox directory mode is not 0700."
+    assert_eq "$(stat -c '%a' "$RUN_DIR/.shelbox/caddy/Caddyfile")" "600" "Caddyfile mode is not 0600."
+    grep -Fq 'reverse_proxy 172.30.0.3:9120' "$RUN_DIR/.shelbox/caddy/Caddyfile" || fail "Caddyfile does not target the bounded edge IP."
+    ! grep -Fq 'reverse_proxy hermes:9120' "$RUN_DIR/.shelbox/caddy/Caddyfile" || fail "Caddyfile targets the default-network service name."
+    if ! (cd "$RUN_DIR" && ./shelfbox remote local) >"$LOG_DIR/remote-local.log" 2>&1; then
+      cat "$LOG_DIR/remote-local.log" >&2
+      fail "remote local failed after Caddy smoke test."
+    fi
+    [ ! -e "$RUN_DIR/.shelbox" ] || fail "Generated remote files remain after remote local."
+    if ! (cd "$RUN_DIR" && ./shelfbox provider set basic) >"$LOG_DIR/provider-basic-after-remote.log" 2>&1; then
+      cat "$LOG_DIR/provider-basic-after-remote.log" >&2
+      fail "Could not restore basic provider after remote smoke test."
+    fi
+    pass "Optional Caddy internal-TLS remote smoke passed and returned to local mode"
+  else
+    pass "Optional Caddy remote smoke skipped because host ports 80/443 are in use"
+  fi
+fi
 
 # --- Preflight: occupied port creates no resources ------------------------
 
