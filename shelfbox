@@ -443,6 +443,9 @@ def apply_changes(functions, payload):
             ]
         )
 
+    if provider in ("basic", "nous"):
+        oauth.pop("self_hosted", None)
+
     provider_aliases = {
         "basic": ("basic", "dashboard_auth/basic"),
         "nous": ("nous", "dashboard_auth/nous"),
