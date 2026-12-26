@@ -53,6 +53,8 @@ TAILSCALE_IMAGE = (
     "72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4"
 )
 DEFAULT_EDGE_SUBNET = "172.30.0.0/24"
+DEFAULT_CADDY_HTTP_PORT = 80
+DEFAULT_CADDY_HTTPS_PORT = 443
 PROVIDERS = ("basic", "nous", "self-hosted")
 REMOTE_MODES = ("local", "caddy", "tailscale")
 PROVIDER_ALIASES = {
@@ -84,6 +86,8 @@ REMOTE_ENV_KEYS = (
     "SHELBOX_CADDY_TLS_MODE",
     "SHELBOX_CADDY_ACME_EMAIL",
     "SHELBOX_CADDY_ACME_CA",
+    "SHELBOX_CADDY_HTTP_PORT",
+    "SHELBOX_CADDY_HTTPS_PORT",
     "SHELBOX_TAILSCALE_HOSTNAME",
 )
 CADDY_DIR = ".shelbox/caddy"
@@ -1308,13 +1312,31 @@ def render_caddyfile(
     acme_ca: str = "",
     cert_path: str = "/etc/caddy/tls/cert.pem",
     key_path: str = "/etc/caddy/tls/key.pem",
+    http_port: int = DEFAULT_CADDY_HTTP_PORT,
+    https_port: int = DEFAULT_CADDY_HTTPS_PORT,
 ) -> str:
     domain = validate_domain(domain)
     if not re.fullmatch(r"[A-Za-z0-9_.-]+:\d{1,5}", upstream):
         raise ShelfBoxError("invalid Caddy upstream address")
     if tls_mode not in ("letsencrypt", "provided", "internal"):
         raise ShelfBoxError("invalid Caddy TLS mode")
+    http_port = validate_port_number(http_port, field="Caddy HTTP port")
+    https_port = validate_port_number(https_port, field="Caddy HTTPS port")
+    if http_port == https_port:
+        raise ShelfBoxError("Caddy HTTP and HTTPS ports must differ")
+    if tls_mode == "letsencrypt" and (
+        http_port != DEFAULT_CADDY_HTTP_PORT
+        or https_port != DEFAULT_CADDY_HTTPS_PORT
+    ):
+        raise ShelfBoxError(
+            "Let's Encrypt mode requires host ports 80 and 443; "
+            "use --tls provided or --tls internal with custom ports"
+        )
     global_lines = ["    admin off"]
+    if http_port != DEFAULT_CADDY_HTTP_PORT:
+        global_lines.append(f"    http_port {http_port}")
+    if https_port != DEFAULT_CADDY_HTTPS_PORT:
+        global_lines.append(f"    https_port {https_port}")
     if acme_ca:
         acme_ca = validate_http_url(acme_ca, field="ACME CA URL", allow_loopback_http=True)
         global_lines.append(f"    acme_ca {acme_ca}")
@@ -1325,7 +1347,14 @@ def render_caddyfile(
             "    }",
         ]
     )
-    site_lines = [f"{domain} {{"]
+    custom_ports = (
+        http_port != DEFAULT_CADDY_HTTP_PORT
+        or https_port != DEFAULT_CADDY_HTTPS_PORT
+    )
+    https_authority = domain if https_port == DEFAULT_CADDY_HTTPS_PORT else f"{domain}:{https_port}"
+    http_authority = domain if http_port == DEFAULT_CADDY_HTTP_PORT else f"{domain}:{http_port}"
+    site_address = f"https://{https_authority}" if custom_ports else domain
+    site_lines = [f"{site_address} {{"]
     if tls_mode == "letsencrypt":
         if email:
             site_lines.append(f"    tls {validate_email(email)}")
@@ -1342,6 +1371,15 @@ def render_caddyfile(
             "}",
         ]
     )
+    if custom_ports:
+        site_lines.extend(
+            [
+                "",
+                f"http://{http_authority} {{",
+                f"    redir https://{https_authority}{{uri}} permanent",
+                "}",
+            ]
+        )
     return "{\n" + "\n".join(global_lines) + "\n}\n\n" + "\n".join(site_lines) + "\n"
 
 
@@ -1371,6 +1409,91 @@ def ensure_private_dir(path: Path) -> None:
 
 def canonical_edge_subnet(subnet: str) -> str:
     return str(validate_edge_subnet(subnet))
+
+
+def host_route_subnets(paths: tuple[str, ...] = ("/proc/net/route",)) -> list[ipaddress.IPv4Network]:
+    networks: list[ipaddress.IPv4Network] = []
+    for path in paths:
+        try:
+            lines = Path(path).read_text(encoding="ascii", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines[1:]:
+            parts = line.split()
+            if len(parts) < 8:
+                continue
+            dest_hex, mask_hex = parts[1], parts[7]
+            if mask_hex == "00000000":
+                continue
+            try:
+                dest = bytes.fromhex(dest_hex)[::-1]
+                mask = bytes.fromhex(mask_hex)[::-1]
+                network = ipaddress.IPv4Network(
+                    f"{ipaddress.IPv4Address(dest)}/{ipaddress.IPv4Address(mask)}",
+                    strict=False,
+                )
+            except ValueError:
+                continue
+            if network.prefixlen:
+                networks.append(network)
+    return networks
+
+
+def select_edge_subnet(
+    project: Project, requested: str | None = None, *, old_mode: str = "local"
+) -> str:
+    explicit = requested if requested is not None else env_get(project, "SHELBOX_EDGE_SUBNET")
+    explicit = (explicit or "").strip()
+    routes = host_route_subnets()
+    if explicit:
+        canonical = canonical_edge_subnet(explicit)
+        network = ipaddress.IPv4Network(canonical)
+        current = (env_get(project, "SHELBOX_EDGE_SUBNET") or "").strip()
+        reuse_current = (
+            old_mode in ("caddy", "tailscale")
+            and current
+            and canonical_edge_subnet(current) == canonical
+        )
+        if not reuse_current and any(network.overlaps(route) for route in routes):
+            raise ShelfBoxError(
+                f"edge subnet {canonical} overlaps an existing host or container route; "
+                "choose an unused private CIDR with --subnet"
+            )
+        return canonical
+    candidates = [
+        DEFAULT_EDGE_SUBNET,
+        "172.31.0.0/24",
+        *[f"10.{octet}.0.0/24" for octet in range(250, 256)],
+        *[f"192.168.{octet}.0/24" for octet in range(250, 256)],
+    ]
+    for candidate in candidates:
+        network = validate_edge_subnet(candidate)
+        if not any(network.overlaps(route) for route in routes):
+            return str(network)
+    raise ShelfBoxError(
+        "no free private edge subnet was found; choose one explicitly with --subnet CIDR"
+    )
+
+
+def validate_port_number(raw: Any, *, field: str) -> int:
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError) as exc:
+        raise ShelfBoxError(f"{field} must be a number from 1 to 65535") from exc
+    if not 1 <= value <= 65535:
+        raise ShelfBoxError(f"{field} must be a number from 1 to 65535")
+    return value
+
+
+def configured_image(project: Project, env_key: str, default: str) -> str:
+    value = (env_get(project, env_key) or "").strip()
+    if not value:
+        return default
+    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ShelfBoxError(f"{env_key} contains invalid characters")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:@-]+", value):
+        raise ShelfBoxError(f"{env_key} is not a valid container image reference")
+    return value
 
 
 def validate_tls_files(cert_file: Path, key_file: Path) -> tuple[bytes, bytes]:
@@ -2614,13 +2737,32 @@ def _docker_port_lines(project: Project, cid: str) -> list[str]:
     return [line.strip() for line in _decode(proc.stdout).splitlines() if line.strip()]
 
 
+def caddy_host_ports(project: Project) -> tuple[int, int]:
+    http_port = validate_port_number(
+        env_get(project, "SHELBOX_CADDY_HTTP_PORT") or DEFAULT_CADDY_HTTP_PORT,
+        field="Caddy HTTP port",
+    )
+    https_port = validate_port_number(
+        env_get(project, "SHELBOX_CADDY_HTTPS_PORT") or DEFAULT_CADDY_HTTPS_PORT,
+        field="Caddy HTTPS port",
+    )
+    if http_port == https_port:
+        raise ShelfBoxError("Caddy HTTP and HTTPS ports must differ")
+    return http_port, https_port
+
+
 def docker_port_mapping_problems(
     container_name: str,
     service: str,
     lines: list[str],
     *,
     mode: str,
+    allowed_public_ports: set[int] | None = None,
 ) -> list[str]:
+    allowed_ports = allowed_public_ports or {
+        DEFAULT_CADDY_HTTP_PORT,
+        DEFAULT_CADDY_HTTPS_PORT,
+    }
     problems: list[str] = []
     for line in lines:
         if "->" not in line:
@@ -2651,7 +2793,7 @@ def docker_port_mapping_problems(
             continue
         if loopback:
             continue
-        if mode == "caddy" and service == "caddy" and container_port in (80, 443):
+        if mode == "caddy" and service == "caddy" and container_port in allowed_ports:
             continue
         problems.append(f"{container_name}: unexpected public port mapping {line}")
     return problems
@@ -2671,6 +2813,12 @@ def project_compose_name(project: Project) -> str:
 
 def public_listener_problems(project: Project, mode: str) -> list[str]:
     problems: list[str] = []
+    allowed_public = {DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT}
+    if mode == "caddy":
+        try:
+            allowed_public = set(caddy_host_ports(project))
+        except ShelfBoxError as exc:
+            problems.append(str(exc))
     if shutil.which("docker"):
         project_name = project_compose_name(project)
         proc = docker(
@@ -2697,7 +2845,13 @@ def public_listener_problems(project: Project, mode: str) -> list[str]:
                     problems.append(f"{name}: {exc}")
                     continue
                 problems.extend(
-                    docker_port_mapping_problems(name, service, lines, mode=mode)
+                    docker_port_mapping_problems(
+                        name,
+                        service,
+                        lines,
+                        mode=mode,
+                        allowed_public_ports=allowed_public,
+                    )
                 )
         else:
             problems.append("cannot inspect project containers for public ports")
@@ -2859,7 +3013,7 @@ def ensure_image_available(project: Project, ref: str) -> None:
 def validate_caddyfile_with_image(
     project: Project, caddyfile: Path, tls_dir: Path
 ) -> None:
-    ensure_image_available(project, CADDY_IMAGE)
+    ensure_image_available(project, configured_image(project, "SHELBOX_CADDY_IMAGE", CADDY_IMAGE))
     ensure_private_dir(project.root / ".shelbox")
     with tempfile.TemporaryDirectory(
         prefix="caddy-validate-", dir=str((project.root / ".shelbox").resolve())
@@ -2894,7 +3048,7 @@ def validate_caddyfile_with_image(
             "XDG_CONFIG_HOME=/config",
             "-e",
             "XDG_DATA_HOME=/data",
-            CADDY_IMAGE,
+            configured_image(project, "SHELBOX_CADDY_IMAGE", CADDY_IMAGE),
             "caddy",
             "validate",
             "--config",
@@ -3155,11 +3309,25 @@ def prepare_caddy_files(
     cert_file: str | None = None,
     key_file: str | None = None,
     upstream: str = CADDY_EDGE_UPSTREAM,
+    http_port: int = DEFAULT_CADDY_HTTP_PORT,
+    https_port: int = DEFAULT_CADDY_HTTPS_PORT,
     validate: bool = True,
 ) -> Path:
     domain = validate_domain(domain)
     if tls_mode not in ("letsencrypt", "provided", "internal"):
         raise ShelfBoxError("TLS mode must be letsencrypt, provided, or internal")
+    http_port = validate_port_number(http_port, field="Caddy HTTP port")
+    https_port = validate_port_number(https_port, field="Caddy HTTPS port")
+    if http_port == https_port:
+        raise ShelfBoxError("Caddy HTTP and HTTPS ports must differ")
+    if tls_mode == "letsencrypt" and (
+        http_port != DEFAULT_CADDY_HTTP_PORT
+        or https_port != DEFAULT_CADDY_HTTPS_PORT
+    ):
+        raise ShelfBoxError(
+            "Let's Encrypt mode requires host ports 80 and 443; "
+            "use --tls provided or --tls internal with custom ports"
+        )
     if tls_mode == "provided":
         if not cert_file or not key_file:
             raise ShelfBoxError("--tls provided requires --cert-file and --key-file")
@@ -3188,6 +3356,8 @@ def prepare_caddy_files(
         tls_mode=tls_mode,
         email=email,
         acme_ca=acme_ca,
+        http_port=http_port,
+        https_port=https_port,
     )
     ensure_private_dir(project.root / ".shelbox")
     caddy_dir = _resolve_caddy_dir(project)
@@ -3283,6 +3453,8 @@ def _write_remote_env(
             "SHELBOX_CADDY_TLS_MODE",
             "SHELBOX_CADDY_ACME_EMAIL",
             "SHELBOX_CADDY_ACME_CA",
+            "SHELBOX_CADDY_HTTP_PORT",
+            "SHELBOX_CADDY_HTTPS_PORT",
         ):
             remove.add(key)
     # write_env_values appends values after processing removals, so optional keys
@@ -3300,17 +3472,41 @@ def apply_remote_caddy(
     cert_file: str | None = None,
     key_file: str | None = None,
     subnet: str | None = None,
+    http_port: int | None = None,
+    https_port: int | None = None,
 ) -> dict[str, Any]:
     domain = validate_domain(domain)
-    public_url = validate_public_url(
-        f"https://{domain}", require_https=True, allow_loopback=False
-    )
-    raw_subnet = (subnet or env_get(project, "SHELBOX_EDGE_SUBNET") or DEFAULT_EDGE_SUBNET).strip()
-    canonical_subnet = canonical_edge_subnet(raw_subnet)
-    _require_real_provider(project, public_url)
     old_mode = remote_mode(project)
+    canonical_subnet = select_edge_subnet(project, subnet, old_mode=old_mode)
+    http_port = validate_port_number(
+        http_port
+        if http_port is not None
+        else (env_get(project, "SHELBOX_CADDY_HTTP_PORT") or DEFAULT_CADDY_HTTP_PORT),
+        field="Caddy HTTP port",
+    )
+    https_port = validate_port_number(
+        https_port
+        if https_port is not None
+        else (env_get(project, "SHELBOX_CADDY_HTTPS_PORT") or DEFAULT_CADDY_HTTPS_PORT),
+        field="Caddy HTTPS port",
+    )
+    if http_port == https_port:
+        raise ShelfBoxError("Caddy HTTP and HTTPS ports must differ")
+    if tls_mode == "letsencrypt" and (
+        http_port != DEFAULT_CADDY_HTTP_PORT
+        or https_port != DEFAULT_CADDY_HTTPS_PORT
+    ):
+        raise ShelfBoxError(
+            "Let's Encrypt mode requires host ports 80 and 443; "
+            "use --tls provided or --tls internal with custom ports"
+        )
+    https_authority = domain if https_port == DEFAULT_CADDY_HTTPS_PORT else f"{domain}:{https_port}"
+    public_url = validate_public_url(
+        f"https://{https_authority}", require_https=True, allow_loopback=False
+    )
+    _require_real_provider(project, public_url)
     old_caddy_running = _service_running(project, "caddy") if old_mode == "caddy" else False
-    for port in (80, 443):
+    for port in (http_port, https_port):
         if host_port_in_use(port) and not old_caddy_running:
             raise ShelfBoxError(
                 f"host port {port} is already in use; stop the process using it before enabling Caddy"
@@ -3345,6 +3541,8 @@ def apply_remote_caddy(
             cert_file=cert_file,
             key_file=key_file,
             upstream=CADDY_EDGE_UPSTREAM,
+            http_port=http_port,
+            https_port=https_port,
             validate=True,
         )
         hermes_apply(
@@ -3363,6 +3561,8 @@ def apply_remote_caddy(
             extra_values={
                 "SHELBOX_CADDY_DOMAIN": domain,
                 "SHELBOX_CADDY_TLS_MODE": tls_mode,
+                "SHELBOX_CADDY_HTTP_PORT": str(http_port),
+                "SHELBOX_CADDY_HTTPS_PORT": str(https_port),
                 **({"SHELBOX_CADDY_ACME_EMAIL": email} if email else {}),
                 **({"SHELBOX_CADDY_ACME_CA": acme_ca} if acme_ca else {}),
             },
@@ -3394,6 +3594,8 @@ def apply_remote_caddy(
             "domain": domain,
             "public_url": public_url,
             "subnet": canonical_subnet,
+            "http_port": http_port,
+            "https_port": https_port,
             "caddyfile": str(caddyfile),
             "warnings": warnings,
         }
@@ -3470,12 +3672,10 @@ def apply_remote_tailscale(
     hostname = validate_tailscale_hostname(hostname)
     auth_key = validate_tailscale_auth_key(auth_key)
     public_url = validate_public_url_for_hostname(public_url, hostname)
-    raw_subnet = (subnet or env_get(project, "SHELBOX_EDGE_SUBNET") or DEFAULT_EDGE_SUBNET).strip()
-    canonical_subnet = canonical_edge_subnet(raw_subnet)
     check_tailscale_tun()
-    _require_real_provider(project, public_url)
-
     old_mode = remote_mode(project)
+    canonical_subnet = select_edge_subnet(project, subnet, old_mode=old_mode)
+    _require_real_provider(project, public_url)
     old_env_bytes = project.env_file.read_bytes() if project.env_file.is_file() else b""
     old_env_mode = (
         stat.S_IMODE(project.env_file.stat().st_mode)
@@ -3510,7 +3710,9 @@ def apply_remote_tailscale(
             extra_values={"SHELBOX_TAILSCALE_HOSTNAME": hostname},
         )
         env_written = True
-        ensure_image_available(project, TAILSCALE_IMAGE)
+        ensure_image_available(
+            project, configured_image(project, "SHELBOX_TAILSCALE_IMAGE", TAILSCALE_IMAGE)
+        )
         write_tailscale_auth_key(project, auth_key)
         hermes_apply(
             project,
@@ -3801,6 +4003,15 @@ def remote_mode_config_problems(project: Project, state: dict[str, Any], mode: s
                 problems.append("compose.caddy.yaml is missing NET_BIND_SERVICE")
             if "SHELBOX_HOST_UID" not in text:
                 problems.append("compose.caddy.yaml does not pin the host UID")
+            for key in ("SHELBOX_CADDY_HTTP_PORT", "SHELBOX_CADDY_HTTPS_PORT"):
+                if key not in text:
+                    problems.append(f"compose.caddy.yaml does not honor {key}")
+        try:
+            caddy_http_port, caddy_https_port = caddy_host_ports(project)
+        except ShelfBoxError as exc:
+            caddy_http_port = DEFAULT_CADDY_HTTP_PORT
+            caddy_https_port = DEFAULT_CADDY_HTTPS_PORT
+            problems.append(str(exc))
         caddy_dir = project.root / CADDY_DIR
         caddyfile = caddy_dir / "Caddyfile"
         if not caddyfile.is_file():
@@ -3826,8 +4037,19 @@ def remote_mode_config_problems(project: Project, state: dict[str, Any], mode: s
                     validate_domain(expected_domain)
                 except ShelfBoxError as exc:
                     problems.append(str(exc))
-                if f"{expected_domain} {{" not in content:
-                    problems.append("Caddyfile does not match SHELBOX_CADDY_DOMAIN")
+                expected_authority = (
+                    expected_domain
+                    if caddy_https_port == DEFAULT_CADDY_HTTPS_PORT
+                    else f"{expected_domain}:{caddy_https_port}"
+                )
+                expected_site = (
+                    f"https://{expected_authority}"
+                    if caddy_http_port != DEFAULT_CADDY_HTTP_PORT
+                    or caddy_https_port != DEFAULT_CADDY_HTTPS_PORT
+                    else expected_domain
+                )
+                if f"{expected_site} {{" not in content:
+                    problems.append("Caddyfile does not match SHELBOX_CADDY_DOMAIN/ports")
             tls_mode = env_get(project, "SHELBOX_CADDY_TLS_MODE") or "letsencrypt"
             if tls_mode not in ("letsencrypt", "provided", "internal"):
                 problems.append(f"invalid Caddy TLS mode {tls_mode!r}")
@@ -3839,13 +4061,27 @@ def remote_mode_config_problems(project: Project, state: dict[str, Any], mode: s
                     problems.append("Caddyfile does not use the provided certificate files")
             elif tls_mode == "internal" and "tls internal" not in content:
                 problems.append("Caddyfile does not enable the internal CA")
-            expected_public = (
-                f"https://{expected_domain}" if expected_domain else ""
-            )
-            if expected_public and public_url != expected_public:
-                problems.append(
-                    f"SHELBOX_PUBLIC_URL must be {expected_public!r} for domain {expected_domain!r}"
+            if caddy_http_port != DEFAULT_CADDY_HTTP_PORT:
+                if f"http_port {caddy_http_port}" not in content:
+                    problems.append(
+                        f"Caddyfile does not configure http_port {caddy_http_port}"
+                    )
+            if caddy_https_port != DEFAULT_CADDY_HTTPS_PORT:
+                if f"https_port {caddy_https_port}" not in content:
+                    problems.append(
+                        f"Caddyfile does not configure https_port {caddy_https_port}"
+                    )
+            if expected_domain:
+                authority = (
+                    expected_domain
+                    if caddy_https_port == DEFAULT_CADDY_HTTPS_PORT
+                    else f"{expected_domain}:{caddy_https_port}"
                 )
+                expected_public = f"https://{authority}"
+                if public_url != expected_public:
+                    problems.append(
+                        f"SHELBOX_PUBLIC_URL must be {expected_public!r} for domain {expected_domain!r}"
+                    )
         details = service_container_details(project, "caddy")
         if not details["running"]:
             problems.append(f"caddy container is not running (state {details['status']})")
@@ -3855,13 +4091,20 @@ def remote_mode_config_problems(project: Project, state: dict[str, Any], mode: s
             except ShelfBoxError as exc:
                 problems.append(str(exc))
             else:
+                expected_ports = {caddy_http_port, caddy_https_port}
                 problems.extend(
-                    docker_port_mapping_problems("caddy", "caddy", lines, mode="caddy")
+                    docker_port_mapping_problems(
+                        "caddy",
+                        "caddy",
+                        lines,
+                        mode="caddy",
+                        allowed_public_ports=expected_ports,
+                    )
                 )
                 public_ports = _caddy_expected_ports(lines)
-                if not {80, 443}.issubset(public_ports):
+                if public_ports != expected_ports:
                     problems.append(
-                        "caddy is not publishing both 80/tcp and 443/tcp on the host"
+                        f"caddy is publishing ports {sorted(public_ports)}; expected {sorted(expected_ports)}"
                     )
     else:
         if override_path.is_file():
@@ -4722,10 +4965,15 @@ def cmd_remote_caddy(project: Project, args: argparse.Namespace) -> int:
         cert_file=args.cert_file,
         key_file=args.key_file,
         subnet=args.subnet,
+        http_port=args.http_port,
+        https_port=args.https_port,
     )
     print(f"Caddy HTTPS profile enabled for {result['domain']}")
     print(f"  public URL : {result['public_url']}")
-    print(f"  edge subnet: {result['subnet']} (edge alias hermes-edge)")
+    print(
+        f"  edge subnet: {result['subnet']} (edge alias hermes-edge)"
+    )
+    print(f"  host ports : {result['http_port']}/tcp, {result['https_port']}/tcp")
     print(f"  Caddyfile  : {result['caddyfile']}")
     for warning in result.get("warnings") or []:
         print(f"  warning    : {warning}")
@@ -4778,6 +5026,11 @@ def cmd_remote_show(project: Project, args: argparse.Namespace) -> int:
     if env_get(project, "SHELBOX_CADDY_DOMAIN"):
         print(f"Caddy domain: {env_get(project, 'SHELBOX_CADDY_DOMAIN')}")
         print(f"Caddy TLS   : {env_get(project, 'SHELBOX_CADDY_TLS_MODE') or 'letsencrypt'}")
+        print(
+            "Caddy ports : "
+            f"{env_get(project, 'SHELBOX_CADDY_HTTP_PORT') or DEFAULT_CADDY_HTTP_PORT}/tcp, "
+            f"{env_get(project, 'SHELBOX_CADDY_HTTPS_PORT') or DEFAULT_CADDY_HTTPS_PORT}/tcp"
+        )
     if env_get(project, "SHELBOX_TAILSCALE_HOSTNAME"):
         print(f"Tailscale host: {env_get(project, 'SHELBOX_TAILSCALE_HOSTNAME')}")
     return 0
@@ -4966,7 +5219,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--key-file", "--key", dest="key_file", help="PEM private key for --tls provided"
     )
     remote_caddy_parser.add_argument(
-        "--subnet", help=f"internal edge subnet (default: {DEFAULT_EDGE_SUBNET})"
+        "--subnet", help="internal edge subnet (auto-selects a free private CIDR by default)"
+    )
+    remote_caddy_parser.add_argument(
+        "--http-port",
+        type=int,
+        default=None,
+        help=f"host HTTP port (default: {DEFAULT_CADDY_HTTP_PORT})",
+    )
+    remote_caddy_parser.add_argument(
+        "--https-port",
+        type=int,
+        default=None,
+        help=f"host HTTPS port (default: {DEFAULT_CADDY_HTTPS_PORT})",
     )
     remote_caddy_parser.set_defaults(func=cmd_remote_caddy)
     remote_tailscale_parser = remote_sub.add_parser(
@@ -4986,7 +5251,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="read the Tailscale auth key from the first line of stdin",
     )
     remote_tailscale_parser.add_argument(
-        "--subnet", help=f"internal edge subnet (default: {DEFAULT_EDGE_SUBNET})"
+        "--subnet", help="internal edge subnet (auto-selects a free private CIDR by default)"
     )
     remote_tailscale_parser.set_defaults(func=cmd_remote_tailscale)
 

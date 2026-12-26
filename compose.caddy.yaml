@@ -19,8 +19,8 @@ services:
     tmpfs:
       - /tmp
     ports:
-      - "80:80"
-      - "443:443"
+      - "${SHELBOX_CADDY_HTTP_PORT:-80}:${SHELBOX_CADDY_HTTP_PORT:-80}"
+      - "${SHELBOX_CADDY_HTTPS_PORT:-443}:${SHELBOX_CADDY_HTTPS_PORT:-443}"
     volumes:
       - ./.shelbox/caddy/Caddyfile:/etc/caddy/Caddyfile:ro
       - ./.shelbox/caddy/tls:/etc/caddy/tls:ro

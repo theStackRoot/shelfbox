@@ -157,17 +157,20 @@ This profile:
 - Runs Caddy pinned to `caddy:2.11.9-alpine` by digest as the host UID/GID with
   `cap_drop: ALL`, only `NET_BIND_SERVICE`, `no-new-privileges`, a read-only root filesystem,
   disabled admin API, and owner-only generated files under `.shelbox/caddy/`.
-- Creates a bounded internal `edge` network (`172.30.0.0/24` by default; override with
-  `--subnet`, /24–/29 private IPv4) with an edge-only `hermes-edge` network alias and no
-  fixed container IP addresses. Use `--subnet <unused-private-cidr>` on a host where the
-  default subnet conflicts with existing Docker/host/VPN networks.
+- Creates a bounded internal `edge` network (auto-selects the first free /24 starting at
+  `172.30.0.0/24`; override with `--subnet`, /24–/29 private IPv4) with an edge-only
+  `hermes-edge` network alias and no fixed container IP addresses. Use `--subnet
+  <unused-private-cidr>` on a host where existing Docker/host/VPN networks conflict.
 - Proxies only via the edge-only `hermes-edge:9120` alias, so `X-Forwarded-*` traffic comes
   from the bounded edge network, not from the default Docker bridge.
-- Writes `webapp.public_url=https://<domain>` and a bounded
-  `dashboard.trusted_proxies` entry for the edge subnet CIDR (`172.30.0.0/24` by default)
-  in Hermes configuration.
-- Preflights domain syntax, host ports 80/443, TLS files, and validates the generated
+- Writes `webapp.public_url=https://<domain>[:https-port]` and a bounded
+  `dashboard.trusted_proxies` entry for the edge subnet CIDR in Hermes configuration.
+- Preflights domain syntax, selected host ports, TLS files, and validates the generated
   Caddyfile with the pinned Caddy image before changing configuration.
+- Supports `--http-port`/`--https-port` (written to `SHELBOX_CADDY_HTTP_PORT`/
+  `SHELBOX_CADDY_HTTPS_PORT`) for provided/internal TLS when 80/443 are used by another
+  service or another user. Let's Encrypt mode requires 80/443. `SHELBOX_CADDY_IMAGE` may
+  override the pinned Caddy image; keep digest pinning when overriding.
 - Keeps the local loopback Webapp port available for local administration/SSH fallback.
 
 TLS modes:
@@ -197,7 +200,8 @@ Tailscale Serve exposes the Webapp only on your private tailnet. There is no Fun
 ingress. The sidecar needs TUN mode and `/dev/net/tun`; it runs pinned
 `tailscale/tailscale:stable` by digest with `cap_drop: ALL` and explicit `NET_ADMIN` plus
 `DAC_READ_SEARCH` (to read the owner-only serve configuration), `no-new-privileges`, and
-host loopback Webapp publication only.
+host loopback Webapp publication only. `SHELBOX_TAILSCALE_IMAGE` may override the pinned
+image; keep digest pinning when overriding.
 
 ```bash
 printf '%s\n' "$TS_AUTHKEY" | ./shelfbox remote tailscale \

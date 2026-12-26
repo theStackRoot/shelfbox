@@ -143,6 +143,22 @@ class ValidatorTests(unittest.TestCase):
     def test_edge_subnet_and_trusted_proxies(self):
         self.assertEqual(sb.canonical_edge_subnet("10.20.30.0/29"), "10.20.30.0/29")
         self.assertEqual(str(sb.validate_edge_subnet("172.30.0.0/24")), "172.30.0.0/24")
+        with tempfile.TemporaryDirectory() as tmp_name:
+            route_file = Path(tmp_name) / "route"
+            route_file.write_text(
+                "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n"
+                "br-123\t00001EAC\t00000000\t0001\t0\t0\t0\t00FFFFFF\n",
+                encoding="utf-8",
+            )
+            parsed = sb.host_route_subnets((str(route_file),))
+            self.assertEqual([str(item) for item in parsed], ["172.30.0.0/24"])
+            project = make_project(Path(tmp_name))
+            with mock.patch.object(
+                sb, "host_route_subnets", return_value=parsed
+            ):
+                self.assertEqual(sb.select_edge_subnet(project), "172.31.0.0/24")
+                with self.assertRaises(sb.ShelfBoxError):
+                    sb.select_edge_subnet(project, "172.30.0.0/24")
         for bad in (
             "0.0.0.0/0",
             "8.8.8.0/24",
@@ -253,6 +269,34 @@ class RenderAndEnvTests(unittest.TestCase):
             sb.render_caddyfile("hermes.example.com", "hermes:9120; rm -rf /")
         with self.assertRaises(sb.ShelfBoxError):
             sb.render_caddyfile("hermes.example.com", "hermes:9120", tls_mode="bad")
+        custom = sb.render_caddyfile(
+            "hermes.example.com",
+            "hermes-edge:9120",
+            tls_mode="internal",
+            http_port=8080,
+            https_port=8443,
+        )
+        self.assertIn("http_port 8080", custom)
+        self.assertIn("https_port 8443", custom)
+        self.assertIn("https://hermes.example.com:8443 {", custom)
+        self.assertIn("http://hermes.example.com:8080 {", custom)
+        self.assertIn("redir https://hermes.example.com:8443{uri} permanent", custom)
+        with self.assertRaises(sb.ShelfBoxError):
+            sb.render_caddyfile(
+                "hermes.example.com",
+                "hermes-edge:9120",
+                tls_mode="letsencrypt",
+                http_port=8080,
+                https_port=8443,
+            )
+        with self.assertRaises(sb.ShelfBoxError):
+            sb.render_caddyfile(
+                "hermes.example.com",
+                "hermes-edge:9120",
+                tls_mode="internal",
+                http_port=8443,
+                https_port=8443,
+            )
 
     def test_render_tailscale_serve_has_no_funnel(self):
         text = sb.render_tailscale_serve()
@@ -513,6 +557,11 @@ class HelperHardeningTests(unittest.TestCase):
 
 
 class RemoteCaddyTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(sb, "host_route_subnets", return_value=[])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _mock_caddy(self, project, *, state=None, running=True):
         state = state or state_basic(
             oidc={
@@ -583,6 +632,56 @@ class RemoteCaddyTests(unittest.TestCase):
             ):
                 self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
             self.assertEqual(stat.S_IMODE(project.env_file.stat().st_mode), 0o600)
+
+    def test_caddy_apply_custom_host_ports_and_image_override(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            project = make_project(
+                Path(tmp_name),
+                "SHELBOX_PROVIDER=self-hosted\nSHELBOX_REMOTE_MODE=local\n"
+                "SHELBOX_CADDY_IMAGE=caddy:2.11.9-alpine@sha256:" + "a" * 64 + "\n",
+            )
+            state = self._mock_caddy(project)
+            with mock.patch.object(sb, "_require_real_provider", return_value=state), \
+                 mock.patch.object(sb, "host_port_in_use", return_value=False), \
+                 mock.patch.object(sb, "container_details", return_value={"running": True}), \
+                 mock.patch.object(sb, "hermes_backup"), \
+                 mock.patch.object(sb, "hermes_restore"), \
+                 mock.patch.object(sb, "hermes_clear_backup"), \
+                 mock.patch.object(sb, "hermes_apply", return_value=state), \
+                 mock.patch.object(sb, "validate_caddyfile_with_image") as validate_image, \
+                 mock.patch.object(sb, "start_service"), \
+                 mock.patch.object(sb, "wait_service_running"), \
+                 mock.patch.object(
+                     sb, "verify_runtime", return_value=[sb.Check("ok", True, "ok")]
+                 ), \
+                 mock.patch.object(sb, "compose_volume_name", return_value=None):
+                result = sb.apply_remote_caddy(
+                    project,
+                    domain="hermes.example.com",
+                    tls_mode="internal",
+                    http_port=8080,
+                    https_port=8443,
+                )
+            self.assertEqual(result["public_url"], "https://hermes.example.com:8443")
+            self.assertEqual(result["http_port"], 8080)
+            self.assertEqual(result["https_port"], 8443)
+            self.assertEqual(sb.env_get(project, "SHELBOX_CADDY_HTTP_PORT"), "8080")
+            self.assertEqual(sb.env_get(project, "SHELBOX_CADDY_HTTPS_PORT"), "8443")
+            text = (project.root / ".shelbox" / "caddy" / "Caddyfile").read_text(
+                encoding="utf-8"
+            )
+            self.assertIn("http_port 8080", text)
+            self.assertIn("https_port 8443", text)
+            self.assertIn("reverse_proxy hermes-edge:9120", text)
+            validate_image.assert_called_once()
+            # configured_image honors the image override at the Docker boundary
+            with mock.patch.object(sb, "_image_present", return_value=True), \
+                 mock.patch.object(sb, "_pull_image") as pull:
+                sb.ensure_image_available(
+                    project,
+                    sb.configured_image(project, "SHELBOX_CADDY_IMAGE", sb.CADDY_IMAGE),
+                )
+            pull.assert_not_called()
 
     def test_caddy_apply_provided_tls_copies_private_files(self):
         openssl = shutil.which("openssl")
@@ -710,6 +809,11 @@ class RemoteCaddyTests(unittest.TestCase):
 
 
 class RemoteTailscaleTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(sb, "host_route_subnets", return_value=[])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _state(self):
         return state_basic(
             oidc={
@@ -929,6 +1033,14 @@ class ListenerAndDoctorTests(unittest.TestCase):
             mode="tailscale",
         )
         self.assertTrue(tailscale)
+        custom_caddy = sb.docker_port_mapping_problems(
+            "caddy",
+            "caddy",
+            ["8080/tcp -> 0.0.0.0:8080", "8443/tcp -> 0.0.0.0:8443"],
+            mode="caddy",
+            allowed_public_ports={8080, 8443},
+        )
+        self.assertEqual(custom_caddy, [])
 
     def test_remote_access_checks_local_and_remote_policy(self):
         with tempfile.TemporaryDirectory() as tmp_name:
