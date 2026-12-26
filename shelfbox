@@ -10,14 +10,18 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import getpass
 import hashlib
 import http.client
 import io
+import ipaddress
 import json
 import os
 import posixpath
 import re
 import shutil
+import socket
+import ssl
 import stat
 import subprocess
 import sys
@@ -40,6 +44,493 @@ BACKUP_SCHEMA = 1
 MANIFEST_NAME = "manifest.json"
 DATA_PREFIX = "data"
 IMAGE_REPO = "nousresearch/hermes-agent"
+CADDY_IMAGE = (
+    "caddy:2.11.9-alpine@sha256:"
+    "003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0"
+)
+TAILSCALE_IMAGE = (
+    "tailscale/tailscale:stable@sha256:"
+    "72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4"
+)
+DEFAULT_EDGE_SUBNET = "172.30.0.0/24"
+DEFAULT_CADDY_HTTP_PORT = 80
+DEFAULT_CADDY_HTTPS_PORT = 443
+PROVIDERS = ("basic", "nous", "self-hosted")
+REMOTE_MODES = ("local", "caddy", "tailscale")
+PROVIDER_ALIASES = {
+    "basic": ("basic", "dashboard_auth/basic"),
+    "nous": ("nous", "dashboard_auth/nous"),
+    "self-hosted": (
+        "self-hosted",
+        "self_hosted",
+        "dashboard_auth/self-hosted",
+        "dashboard_auth/self_hosted",
+    ),
+}
+PROVIDER_CANONICAL = {
+    "basic": "dashboard_auth/basic",
+    "nous": "dashboard_auth/nous",
+    "self-hosted": "dashboard_auth/self_hosted",
+}
+CADDY_EDGE_UPSTREAM = "hermes-edge:9120"
+TAILSCALE_EDGE_UPSTREAM = "http://hermes-edge:9120"
+REMOTE_ENV_KEYS = (
+    "COMPOSE_FILE",
+    "SHELBOX_PUBLIC_URL",
+    "SHELBOX_EDGE_SUBNET",
+    "SHELBOX_PROXY_EDGE_IP",
+    "SHELBOX_HERMES_EDGE_IP",
+    "SHELBOX_HOST_UID",
+    "SHELBOX_HOST_GID",
+    "SHELBOX_CADDY_DOMAIN",
+    "SHELBOX_CADDY_TLS_MODE",
+    "SHELBOX_CADDY_ACME_EMAIL",
+    "SHELBOX_CADDY_ACME_CA",
+    "SHELBOX_CADDY_HTTP_PORT",
+    "SHELBOX_CADDY_HTTPS_PORT",
+    "SHELBOX_TAILSCALE_HOSTNAME",
+)
+CADDY_DIR = ".shelbox/caddy"
+TAILSCALE_DIR = ".shelbox/tailscale"
+HELPER_JSON_PREFIX = "SHELBOX_JSON:"
+HELPER_ERROR_PREFIX = "SHELBOX_ERROR:"
+HERMES_HELPER_SCRIPT = r"""
+import copy
+import json
+import os
+import shutil
+import stat
+import sys
+from pathlib import Path
+
+PREFIX = "SHELBOX_JSON:"
+ERROR_PREFIX = "SHELBOX_ERROR:"
+
+
+def fail(message):
+    print(ERROR_PREFIX + str(message), file=sys.stderr)
+    raise SystemExit(1)
+
+
+def emit(payload):
+    print(PREFIX + json.dumps(payload, sort_keys=True))
+
+
+def api():
+    try:
+        from hermes_cli.config import (
+            atomic_config_replace,
+            get_config_path,
+            get_env_path,
+            load_env,
+            read_user_config_raw,
+            remove_env_value,
+            save_env_value,
+        )
+    except Exception as exc:
+        fail("Hermes configuration API unavailable: " + type(exc).__name__)
+    return {
+        "atomic_config_replace": atomic_config_replace,
+        "get_config_path": get_config_path,
+        "get_env_path": get_env_path,
+        "load_env": load_env,
+        "read_user_config_raw": read_user_config_raw,
+        "remove_env_value": remove_env_value,
+        "save_env_value": save_env_value,
+    }
+
+
+def atomic_write_bytes(path, data, mode=0o600):
+    path = Path(path)
+    tmp = path.with_name("." + path.name + ".shelbox-tmp." + str(os.getpid()))
+    try:
+        with open(tmp, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def read_document(functions):
+    path = Path(functions["get_config_path"]())
+    try:
+        raw = functions["read_user_config_raw"](path)
+        document = copy.deepcopy(dict(raw)) if raw else {}
+    except Exception as exc:
+        fail("cannot read Hermes config: " + type(exc).__name__)
+    if not isinstance(document, dict):
+        fail("Hermes config is not a mapping")
+    return path, document
+
+
+def backup_paths(functions):
+    config_path = Path(functions["get_config_path"]())
+    env_path = Path(functions["get_env_path"]())
+    backup_dir = config_path.parent / ".shelbox-rollback"
+    registration_path = config_path.parent / "webapp" / "sign-in-registration.json"
+    return config_path, env_path, backup_dir, registration_path
+
+
+def make_backup(functions):
+    config_path, env_path, backup_dir, registration_path = backup_paths(functions)
+    try:
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir)
+        backup_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(backup_dir, 0o700)
+        manifest = {"config": False, "env": False, "registration": False}
+        if config_path.is_file():
+            shutil.copyfile(config_path, backup_dir / "config.yaml")
+            os.chmod(backup_dir / "config.yaml", 0o600)
+            manifest["config"] = True
+        if env_path.is_file():
+            shutil.copyfile(env_path, backup_dir / "env")
+            os.chmod(backup_dir / "env", 0o600)
+            manifest["env"] = True
+        if registration_path.is_file():
+            shutil.copyfile(registration_path, backup_dir / "registration.json")
+            os.chmod(backup_dir / "registration.json", 0o600)
+            manifest["registration"] = True
+        atomic_write_bytes(backup_dir / "manifest.json", json.dumps(manifest).encode(), 0o600)
+    except Exception as exc:
+        fail("cannot snapshot Hermes state: " + type(exc).__name__)
+
+
+def restore_backup(functions):
+    config_path, env_path, backup_dir, registration_path = backup_paths(functions)
+    manifest_path = backup_dir / "manifest.json"
+    if not manifest_path.is_file():
+        fail("no Hermes state snapshot exists")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if manifest.get("config"):
+            atomic_write_bytes(config_path, (backup_dir / "config.yaml").read_bytes(), 0o600)
+        elif config_path.exists():
+            config_path.unlink()
+        if manifest.get("env"):
+            atomic_write_bytes(env_path, (backup_dir / "env").read_bytes(), 0o600)
+        elif env_path.exists():
+            env_path.unlink()
+        if manifest.get("registration"):
+            atomic_write_bytes(
+                registration_path,
+                (backup_dir / "registration.json").read_bytes(),
+                0o600,
+            )
+        elif registration_path.exists():
+            registration_path.unlink()
+    except Exception as exc:
+        fail("cannot restore Hermes state snapshot: " + type(exc).__name__)
+
+
+def clear_backup(functions):
+    _config_path, _env_path, backup_dir, _registration_path = backup_paths(functions)
+    try:
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir)
+    except Exception as exc:
+        fail("cannot remove Hermes state snapshot: " + type(exc).__name__)
+
+
+def config_section(parent, key):
+    value = parent.get(key)
+    if not isinstance(value, dict):
+        value = {}
+        parent[key] = value
+    return value
+
+
+def collect_state(functions):
+    config_path, document = read_document(functions)
+    webapp = document.get("webapp")
+    webapp = webapp if isinstance(webapp, dict) else {}
+    dashboard = document.get("dashboard")
+    dashboard = dashboard if isinstance(dashboard, dict) else {}
+    oauth = dashboard.get("oauth")
+    oauth = oauth if isinstance(oauth, dict) else {}
+    self_hosted = oauth.get("self_hosted")
+    self_hosted = self_hosted if isinstance(self_hosted, dict) else {}
+    plugins = document.get("plugins")
+    plugins = plugins if isinstance(plugins, dict) else {}
+    disabled = plugins.get("disabled")
+    disabled = [str(item) for item in disabled] if isinstance(disabled, list) else []
+
+    env = {}
+    try:
+        loaded = functions["load_env"]() or {}
+        if isinstance(loaded, dict):
+            env = {str(key): str(value) for key, value in loaded.items()}
+    except Exception:
+        env = {}
+
+    registration = None
+    registration_path = config_path.parent / "webapp" / "sign-in-registration.json"
+    try:
+        raw_registration = json.loads(registration_path.read_text(encoding="utf-8"))
+        if isinstance(raw_registration, dict):
+            registration = {
+                "own_client": raw_registration.get("own_client") is True,
+                "client_id": str(raw_registration.get("client_id") or ""),
+                "portal": str(raw_registration.get("portal") or ""),
+                "callback": str(raw_registration.get("callback") or ""),
+            }
+    except FileNotFoundError:
+        registration = None
+    except Exception:
+        registration = None
+
+    def text(section, key):
+        value = section.get(key)
+        return value if isinstance(value, str) else ""
+
+    oidc_cfg_issuer = text(self_hosted, "issuer").strip()
+    oidc_cfg_client = text(self_hosted, "client_id").strip()
+    oidc_cfg_scopes = text(self_hosted, "scopes").strip()
+    oidc_issuer = env.get("HERMES_DASHBOARD_OIDC_ISSUER", "").strip() or oidc_cfg_issuer
+    oidc_client_id = env.get("HERMES_DASHBOARD_OIDC_CLIENT_ID", "").strip() or oidc_cfg_client
+    oidc_scopes = env.get("HERMES_DASHBOARD_OIDC_SCOPES", "").strip() or oidc_cfg_scopes
+    oidc_secret_present = bool(
+        env.get("HERMES_DASHBOARD_OIDC_CLIENT_SECRET", "").strip()
+        or str(self_hosted.get("client_secret") or "").strip()
+    )
+
+    oauth_cfg_client = text(oauth, "client_id").strip()
+    oauth_cfg_portal = text(oauth, "portal_url").strip()
+    reg_client = registration.get("client_id", "") if registration else ""
+    reg_portal = registration.get("portal", "") if registration else ""
+    oauth_client_id = (
+        env.get("HERMES_DASHBOARD_OAUTH_CLIENT_ID", "").strip()
+        or oauth_cfg_client
+        or reg_client
+    )
+    oauth_portal_url = (
+        env.get("HERMES_DASHBOARD_PORTAL_URL", "").strip()
+        or oauth_cfg_portal
+        or reg_portal
+        or "https://portal.nousresearch.com"
+    )
+
+    basic = dashboard.get("basic_auth")
+    basic = basic if isinstance(basic, dict) else {}
+    basic_configured = bool(
+        str(basic.get("username") or "").strip()
+        and (str(basic.get("password_hash") or "").strip() or str(basic.get("password") or "").strip())
+    )
+
+    config_mode = None
+    env_mode = None
+    env_path = Path(functions["get_env_path"]())
+    try:
+        config_mode = stat.S_IMODE(config_path.stat().st_mode)
+    except OSError:
+        pass
+    try:
+        env_mode = stat.S_IMODE(env_path.stat().st_mode)
+    except OSError:
+        pass
+
+    return {
+        "webapp": {
+            "enabled": webapp.get("enabled"),
+            "host": webapp.get("host"),
+            "port": webapp.get("port"),
+            "public_url": webapp.get("public_url"),
+        },
+        "trusted_proxies": dashboard.get("trusted_proxies", []),
+        "disabled_plugins": disabled,
+        "basic_configured": basic_configured,
+        "oidc": {
+            "issuer": oidc_issuer,
+            "client_id": oidc_client_id,
+            "scopes": oidc_scopes,
+            "secret_present": oidc_secret_present,
+            "config_issuer": oidc_cfg_issuer,
+            "config_client_id": oidc_cfg_client,
+            "config_scopes": oidc_cfg_scopes,
+        },
+        "oauth": {
+            "client_id": oauth_client_id,
+            "portal_url": oauth_portal_url,
+            "config_client_id": oauth_cfg_client,
+            "config_portal_url": oauth_cfg_portal,
+        },
+        "registration": registration,
+        "config_mode": config_mode,
+        "env_mode": env_mode,
+        "config_path": str(config_path),
+    }
+
+
+def apply_changes(functions, payload):
+    config_path, document = read_document(functions)
+    env_path = Path(functions["get_env_path"]())
+    webapp = config_section(document, "webapp")
+    dashboard = config_section(document, "dashboard")
+    plugins = config_section(document, "plugins")
+    oauth = config_section(dashboard, "oauth")
+
+    if payload.get("ensure_webapp"):
+        webapp["enabled"] = True
+        webapp["host"] = "0.0.0.0"
+        webapp["port"] = 9120
+    if "public_url" in payload:
+        webapp["public_url"] = str(payload.get("public_url") or "")
+    if "trusted_proxies" in payload:
+        value = payload.get("trusted_proxies")
+        dashboard["trusted_proxies"] = [str(item) for item in value] if isinstance(value, list) else []
+
+    if isinstance(oauth.get("self_hosted"), dict):
+        oauth["self_hosted"].pop("client_secret", None)
+
+    provider = payload.get("provider")
+    remove_env = []
+    set_env_secret = None
+    clear_secret = bool(payload.get("clear_oidc_secret"))
+
+    if provider == "self-hosted":
+        oidc_payload = payload.get("oidc") if isinstance(payload.get("oidc"), dict) else {}
+        self_hosted = config_section(oauth, "self_hosted")
+        for key in ("issuer", "client_id", "scopes"):
+            if key in oidc_payload:
+                self_hosted[key] = oidc_payload[key]
+        if "id_token_leeway" in oidc_payload and oidc_payload["id_token_leeway"] is not None:
+            self_hosted["id_token_leeway"] = oidc_payload["id_token_leeway"]
+        self_hosted.pop("client_secret", None)
+        remove_env.extend(
+            [
+                "HERMES_DASHBOARD_OIDC_ISSUER",
+                "HERMES_DASHBOARD_OIDC_CLIENT_ID",
+                "HERMES_DASHBOARD_OIDC_SCOPES",
+                "HERMES_DASHBOARD_OAUTH_CLIENT_ID",
+                "HERMES_DASHBOARD_PORTAL_URL",
+            ]
+        )
+        if clear_secret:
+            remove_env.append("HERMES_DASHBOARD_OIDC_CLIENT_SECRET")
+        if payload.get("oidc_secret"):
+            set_env_secret = str(payload["oidc_secret"])
+    elif provider == "nous":
+        nous_payload = payload.get("nous") if isinstance(payload.get("nous"), dict) else {}
+        if "client_id" in nous_payload:
+            oauth["client_id"] = str(nous_payload.get("client_id") or "")
+        if "portal_url" in nous_payload:
+            oauth["portal_url"] = str(nous_payload.get("portal_url") or "")
+        remove_env.extend(
+            [
+                "HERMES_DASHBOARD_OIDC_ISSUER",
+                "HERMES_DASHBOARD_OIDC_CLIENT_ID",
+                "HERMES_DASHBOARD_OIDC_SCOPES",
+                "HERMES_DASHBOARD_OIDC_CLIENT_SECRET",
+                "HERMES_DASHBOARD_OAUTH_CLIENT_ID",
+                "HERMES_DASHBOARD_PORTAL_URL",
+            ]
+        )
+    elif provider == "basic":
+        remove_env.extend(
+            [
+                "HERMES_DASHBOARD_OIDC_ISSUER",
+                "HERMES_DASHBOARD_OIDC_CLIENT_ID",
+                "HERMES_DASHBOARD_OIDC_SCOPES",
+                "HERMES_DASHBOARD_OIDC_CLIENT_SECRET",
+                "HERMES_DASHBOARD_OAUTH_CLIENT_ID",
+                "HERMES_DASHBOARD_PORTAL_URL",
+            ]
+        )
+
+    if provider in ("basic", "nous"):
+        oauth.pop("self_hosted", None)
+
+    provider_aliases = {
+        "basic": ("basic", "dashboard_auth/basic"),
+        "nous": ("nous", "dashboard_auth/nous"),
+        "self-hosted": (
+            "self-hosted",
+            "self_hosted",
+            "dashboard_auth/self-hosted",
+            "dashboard_auth/self_hosted",
+        ),
+    }
+    canonical = {
+        "basic": "dashboard_auth/basic",
+        "nous": "dashboard_auth/nous",
+        "self-hosted": "dashboard_auth/self_hosted",
+    }
+    if provider in provider_aliases:
+        disabled_raw = plugins.get("disabled")
+        disabled = {str(item) for item in disabled_raw} if isinstance(disabled_raw, list) else set()
+        disabled.difference_update(provider_aliases[provider])
+        for other, aliases in provider_aliases.items():
+            if other != provider:
+                disabled.difference_update(aliases)
+                disabled.add(canonical[other])
+        plugins["disabled"] = sorted(disabled)
+
+    try:
+        functions["atomic_config_replace"](config_path, document)
+        os.chmod(config_path, 0o600)
+    except Exception as exc:
+        fail("cannot write Hermes config: " + type(exc).__name__)
+
+    try:
+        for key in dict.fromkeys(remove_env):
+            try:
+                functions["remove_env_value"](key)
+            except Exception:
+                pass
+        if set_env_secret is not None:
+            functions["save_env_value"](
+                "HERMES_DASHBOARD_OIDC_CLIENT_SECRET",
+                set_env_secret,
+                env_path=env_path,
+            )
+        if env_path.exists():
+            os.chmod(env_path, 0o600)
+    except Exception as exc:
+        fail("cannot update Hermes environment: " + type(exc).__name__)
+
+
+def main():
+    try:
+        payload = json.load(sys.stdin) if not sys.stdin.isatty() else {}
+    except Exception:
+        fail("invalid helper input")
+    if not isinstance(payload, dict):
+        fail("invalid helper input")
+    action = payload.get("action")
+    functions = api()
+    if action == "state":
+        emit(collect_state(functions))
+    elif action == "apply":
+        try:
+            apply_changes(functions, payload)
+        except SystemExit:
+            raise
+        except Exception as exc:
+            fail("configuration update failed: " + type(exc).__name__)
+        emit(collect_state(functions))
+    elif action == "backup":
+        make_backup(functions)
+        emit({"ok": True})
+    elif action == "restore":
+        restore_backup(functions)
+        emit({"ok": True})
+    elif action == "clear":
+        clear_backup(functions)
+        emit({"ok": True})
+    else:
+        fail("unknown helper action")
+
+
+if __name__ == "__main__":
+    main()
+"""
+
 REGISTRY_TAGS_URL = (
     f"https://hub.docker.com/v2/repositories/{IMAGE_REPO}/tags"
     "?page_size=100&ordering=last_updated"
@@ -99,9 +590,11 @@ def _decode(data: bytes | str | None) -> str:
     return data or ""
 
 
-def _tail(data: bytes | str | None) -> str:
-    lines = [line for line in _decode(data).strip().splitlines() if line.strip()]
-    return lines[-1] if lines else "unknown error"
+def _tail(data: bytes | str | None, *, lines: int = 1) -> str:
+    rows = [line for line in _decode(data).strip().splitlines() if line.strip()]
+    if not rows:
+        return "unknown error"
+    return " | ".join(rows[-max(1, lines) :])
 
 
 def run_cmd(
@@ -206,23 +699,51 @@ def env_get(project: Project, key: str) -> str | None:
     return value
 
 
-def write_env_value(project: Project, key: str, value: str) -> None:
+def _validate_env_key_value(key: str, value: str) -> None:
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+        raise ShelfBoxError(f"invalid .env key: {key!r}")
+    if any(char in value for char in ("\n", "\r", "\x00")):
+        raise ShelfBoxError(f"invalid value for {key}: control characters are not allowed")
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ShelfBoxError(f"invalid value for {key}: control characters are not allowed")
+
+
+def write_env_values(
+    project: Project,
+    values: dict[str, str],
+    remove: tuple[str, ...] | list[str] = (),
+) -> None:
+    for key, value in values.items():
+        _validate_env_key_value(key, str(value))
+    remove_set = set(remove)
+    for key in remove_set:
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+            raise ShelfBoxError(f"invalid .env key: {key!r}")
     lines = read_env_lines(project)
     out: list[str] = []
-    replaced = False
+    replaced: set[str] = set()
     for raw in lines:
         stripped = raw.strip()
         candidate = stripped[len("export ") :] if stripped.startswith("export ") else stripped
         match = ENV_KEY_RE.match(candidate) if "=" in candidate else None
-        if match and match.group("key") == key:
-            if not replaced:
-                out.append(f"{key}={value}")
-                replaced = True
-            continue
+        if match:
+            key = match.group("key")
+            if key in remove_set:
+                continue
+            if key in values:
+                if key not in replaced:
+                    out.append(f"{key}={values[key]}")
+                    replaced.add(key)
+                continue
         out.append(raw)
-    if not replaced:
-        out.append(f"{key}={value}")
+    for key, value in values.items():
+        if key not in replaced:
+            out.append(f"{key}={value}")
     atomic_write(project.env_file, "\n".join(out).rstrip("\n") + "\n", mode=0o600)
+
+
+def write_env_value(project: Project, key: str, value: str) -> None:
+    write_env_values(project, {key: value})
 
 
 def compose_config(project: Project) -> dict[str, Any]:
@@ -299,18 +820,745 @@ def parse_ref(ref: str) -> dict[str, str]:
     }
 
 
+# -- Phase 2 validation and remote configuration helpers --------------------
+
+
+def validate_domain(raw: str) -> str:
+    value = (raw or "").strip().lower()
+    if not value:
+        raise ShelfBoxError("domain is required")
+    if value.endswith("."):
+        raise ShelfBoxError("domain must not end with a dot")
+    if len(value) > 253:
+        raise ShelfBoxError("domain is too long")
+    if any(char.isspace() or ord(char) < 32 or char in "/:@?#\\" for char in value):
+        raise ShelfBoxError(f"invalid domain: {raw!r}")
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        pass
+    else:
+        raise ShelfBoxError("domain must be a DNS name, not an IP address")
+    labels = value.split(".")
+    if len(labels) < 2:
+        raise ShelfBoxError("domain must be a fully qualified name (for example hermes.example.com)")
+    for label in labels:
+        if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label):
+            raise ShelfBoxError(f"invalid domain label {label!r}")
+    if value in ("localhost", "localhost.localdomain") or value.endswith(".localhost"):
+        raise ShelfBoxError("domain must not be a loopback name")
+    return value
+
+
+def _is_loopback_hostname(host: str) -> bool:
+    cleaned = host.rstrip(".").lower()
+    if cleaned == "localhost" or cleaned.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(cleaned).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_public_url(
+    raw: str,
+    *,
+    require_https: bool = True,
+    allow_loopback: bool = False,
+    allow_path: bool = False,
+    field: str = "public URL",
+) -> str:
+    value = (raw or "").strip()
+    if not value:
+        raise ShelfBoxError(f"{field} is required")
+    if any(char in value for char in "\"'<> \t\r\n?#@\\"):
+        raise ShelfBoxError(
+            f"{field} must be an http(s) URL without credentials, query, fragment, or whitespace"
+        )
+    try:
+        parts = urllib.parse.urlsplit(value)
+        port = parts.port
+    except ValueError as exc:
+        raise ShelfBoxError(f"invalid {field}: {exc}") from exc
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ShelfBoxError(f"{field} must use https://")
+    if require_https and scheme != "https":
+        raise ShelfBoxError(f"{field} must use https://")
+    if scheme == "http" and not allow_loopback:
+        raise ShelfBoxError(f"{field} must use https://")
+    if not parts.hostname:
+        raise ShelfBoxError(f"{field} must include a hostname")
+    if port == 0:
+        raise ShelfBoxError(f"{field} port must be between 1 and 65535")
+    if parts.username is not None or parts.password is not None:
+        raise ShelfBoxError(f"{field} must not include credentials")
+    host = parts.hostname.lower()
+    if not allow_loopback and _is_loopback_hostname(host):
+        raise ShelfBoxError(f"{field} must be a non-loopback address")
+    try:
+        parsed_ip = ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            host = host.encode("idna").decode("ascii")
+        except UnicodeError as exc:
+            raise ShelfBoxError(f"{field} has an invalid hostname") from exc
+        if not host or len(host) > 253:
+            raise ShelfBoxError(f"{field} has an invalid hostname")
+        for label in host.rstrip(".").split("."):
+            if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label):
+                raise ShelfBoxError(f"{field} has an invalid hostname")
+        if host.rstrip(".") in ("localhost", "localhost.localdomain") or host.rstrip(".").endswith(".localhost"):
+            if not allow_loopback:
+                raise ShelfBoxError(f"{field} must be a non-loopback address")
+    else:
+        if parsed_ip.is_unspecified or parsed_ip.is_multicast:
+            raise ShelfBoxError(f"{field} host must be a unicast address")
+        if host != parsed_ip.compressed:
+            host = parsed_ip.compressed
+    path = parts.path or ""
+    if path in ("", "/"):
+        path = ""
+    elif not allow_path:
+        raise ShelfBoxError(f"{field} must be an origin without a path")
+    elif ".." in path.split("/"):
+        raise ShelfBoxError(f"{field} path must not contain '..'")
+    if parts.fragment:
+        raise ShelfBoxError(f"{field} must not include a fragment")
+    host_text = f"[{host}]" if ":" in host else host
+    netloc = host_text if port is None else f"{host_text}:{port}"
+    normalized = f"{scheme}://{netloc}{path}".rstrip("/")
+    return normalized
+
+
+def validate_issuer_url(raw: str) -> str:
+    value = (raw or "").strip()
+    if not value:
+        raise ShelfBoxError("OIDC issuer URL is required")
+    if any(char in value for char in "\"'<> \t\r\n?#@\\"):
+        raise ShelfBoxError("OIDC issuer URL must not contain credentials, query, fragment, or whitespace")
+    try:
+        parts = urllib.parse.urlsplit(value)
+        port = parts.port
+    except ValueError as exc:
+        raise ShelfBoxError(f"invalid OIDC issuer URL: {exc}") from exc
+    if parts.username is not None or parts.password is not None:
+        raise ShelfBoxError("OIDC issuer URL must not include credentials")
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    loopback = host in ("localhost", "127.0.0.1", "::1")
+    if scheme != "https" and not (scheme == "http" and loopback):
+        raise ShelfBoxError("OIDC issuer URL must use https:// (or http:// on loopback)")
+    if not host or port == 0:
+        raise ShelfBoxError("OIDC issuer URL must include a valid host")
+    path = parts.path or ""
+    if ".." in path.split("/"):
+        raise ShelfBoxError("OIDC issuer URL path must not contain '..'")
+    host_text = f"[{host}]" if ":" in host else host
+    netloc = host_text if port is None else f"{host_text}:{port}"
+    return f"{scheme}://{netloc}{path}".rstrip("/")
+
+
+def validate_http_url(raw: str, *, field: str = "URL", allow_loopback_http: bool = False) -> str:
+    value = (raw or "").strip()
+    if not value:
+        raise ShelfBoxError(f"{field} is required")
+    if any(char in value for char in "\"'<> \t\r\n?#@\\"):
+        raise ShelfBoxError(f"{field} must not contain credentials, query, fragment, or whitespace")
+    try:
+        parts = urllib.parse.urlsplit(value)
+        port = parts.port
+    except ValueError as exc:
+        raise ShelfBoxError(f"invalid {field}: {exc}") from exc
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    loopback = host in ("localhost", "127.0.0.1", "::1")
+    if scheme != "https" and not (allow_loopback_http and scheme == "http" and loopback):
+        raise ShelfBoxError(f"{field} must use https://")
+    if not host or port == 0:
+        raise ShelfBoxError(f"{field} must include a valid host")
+    path = parts.path or ""
+    if ".." in path.split("/"):
+        raise ShelfBoxError(f"{field} path must not contain '..'")
+    host_text = f"[{host}]" if ":" in host else host
+    netloc = host_text if port is None else f"{host_text}:{port}"
+    return f"{scheme}://{netloc}{path}".rstrip("/")
+
+
+def validate_client_id(raw: str, *, field: str = "OIDC client ID") -> str:
+    value = (raw or "").strip()
+    if not value:
+        raise ShelfBoxError(f"{field} is required")
+    if len(value) > 512:
+        raise ShelfBoxError(f"{field} is too long")
+    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ShelfBoxError(f"{field} must not contain whitespace or control characters")
+    return value
+
+
+def validate_scopes(raw: str) -> str:
+    value = (raw or "").strip()
+    if not value:
+        raise ShelfBoxError("OIDC scopes must not be empty")
+    if len(value) > 1024 or any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ShelfBoxError("OIDC scopes contain invalid characters")
+    tokens = value.split()
+    for token in tokens:
+        if not re.fullmatch(r"[A-Za-z0-9_.:/-]+", token):
+            raise ShelfBoxError(f"invalid OIDC scope token {token!r}")
+    if "openid" not in tokens:
+        raise ShelfBoxError("OIDC scopes must include 'openid'")
+    return " ".join(tokens)
+
+
+def validate_leeway(raw: Any) -> float | int:
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ShelfBoxError("id_token_leeway must be a number of seconds") from exc
+    if not (0 <= value <= 300) or value != value or value in (float("inf"), float("-inf")):
+        raise ShelfBoxError("id_token_leeway must be between 0 and 300 seconds")
+    return int(value) if value.is_integer() else value
+
+
+def validate_edge_subnet(raw: str) -> ipaddress.IPv4Network:
+    value = (raw or "").strip()
+    try:
+        network = ipaddress.IPv4Network(value, strict=True)
+    except ValueError as exc:
+        raise ShelfBoxError(f"invalid edge subnet {raw!r}: {exc}") from exc
+    if not network.is_private or network.is_loopback or network.is_link_local or network.is_multicast:
+        raise ShelfBoxError("edge subnet must be a bounded private IPv4 network")
+    if not (24 <= network.prefixlen <= 29):
+        raise ShelfBoxError("edge subnet must be between /24 and /29")
+    return network
+
+
+def validate_trusted_proxy(raw: str) -> str:
+    value = (raw or "").strip()
+    if not value or value in ("*", "0.0.0.0/0", "::/0"):
+        raise ShelfBoxError("trusted proxies must be bounded IP addresses or CIDRs")
+    try:
+        iface = ipaddress.ip_interface(value)
+    except ValueError as exc:
+        raise ShelfBoxError(f"invalid trusted proxy {raw!r}: {exc}") from exc
+    network = iface.network
+    if isinstance(iface.ip, ipaddress.IPv4Address):
+        if network.prefixlen < 24:
+            raise ShelfBoxError("trusted proxy IPv4 CIDR must be /24 or narrower")
+    else:
+        if network.prefixlen < 64:
+            raise ShelfBoxError("trusted proxy IPv6 CIDR must be /64 or narrower")
+    if iface.ip.is_unspecified or iface.ip.is_multicast:
+        raise ShelfBoxError("trusted proxy must not be unspecified or multicast")
+    if network.prefixlen == iface.max_prefixlen:
+        return str(iface.ip)
+    return str(network)
+
+
+def validate_trusted_proxies(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        raise ShelfBoxError("dashboard.trusted_proxies must be a list of bounded IP/CIDR entries")
+    if len(raw) > 32:
+        raise ShelfBoxError("dashboard.trusted_proxies has too many entries")
+    result: list[str] = []
+    for item in raw:
+        canonical = validate_trusted_proxy(str(item))
+        if canonical not in result:
+            result.append(canonical)
+    return result
+
+
+def validate_tailscale_hostname(raw: str) -> str:
+    value = (raw or "").strip().lower()
+    if not value or len(value) > 63:
+        raise ShelfBoxError("Tailscale hostname must be 1-63 characters")
+    if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", value):
+        raise ShelfBoxError("Tailscale hostname must be one DNS label with letters, digits, or hyphens")
+    if value in ("localhost", "local") or value.isdigit():
+        raise ShelfBoxError("Tailscale hostname must be a valid node name")
+    return value
+
+
+def validate_tailscale_auth_key(raw: str) -> str:
+    value = raw or ""
+    if not value or len(value) > 512:
+        raise ShelfBoxError("Tailscale auth key is required")
+    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ShelfBoxError("Tailscale auth key must not contain whitespace or control characters")
+    if not re.fullmatch(r"tskey-[A-Za-z0-9_-]{4,}", value):
+        raise ShelfBoxError("Tailscale auth key must start with 'tskey-' and contain only safe characters")
+    return value
+
+
+def validate_public_url_for_hostname(raw: str, hostname: str) -> str:
+    value = validate_public_url(raw, require_https=True, allow_loopback=False)
+    host = urllib.parse.urlsplit(value).hostname or ""
+    if host.split(".", 1)[0].lower() != hostname:
+        raise ShelfBoxError(
+            "Tailscale public URL hostname must start with the Tailscale hostname "
+            f"{hostname!r} (for example https://{hostname}.<tailnet>.ts.net)"
+        )
+    return value
+
+
+def validate_email(raw: str) -> str:
+    value = (raw or "").strip()
+    if not value:
+        raise ShelfBoxError("ACME email must not be empty")
+    if len(value) > 254 or any(
+        char.isspace() or ord(char) < 32 or char in "\"'<>#"
+        for char in value
+    ):
+        raise ShelfBoxError("invalid ACME email address")
+    if value.count("@") != 1:
+        raise ShelfBoxError("invalid ACME email address")
+    local, domain = value.split("@", 1)
+    if not local or not domain or "." not in domain:
+        raise ShelfBoxError("invalid ACME email address")
+    return value
+
+
+def validate_oidc_secret(raw: str) -> str:
+    value = raw or ""
+    if not value:
+        raise ShelfBoxError("client secret must not be empty")
+    if len(value.encode("utf-8")) > 4096:
+        raise ShelfBoxError("client secret is too long")
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ShelfBoxError("client secret must not contain control characters")
+    return value
+
+
+def expected_provider(project: Project) -> str:
+    value = (env_get(project, "SHELBOX_PROVIDER") or "basic").strip()
+    if value not in PROVIDERS:
+        raise ShelfBoxError(f"invalid SHELBOX_PROVIDER value {value!r}")
+    return value
+
+
+def remote_mode(project: Project) -> str:
+    value = (env_get(project, "SHELBOX_REMOTE_MODE") or "local").strip()
+    if value not in REMOTE_MODES:
+        raise ShelfBoxError(f"invalid SHELBOX_REMOTE_MODE value {value!r}")
+    return value
+
+
+def provider_disabled(state: dict[str, Any], provider: str) -> bool:
+    disabled = state.get("disabled_plugins")
+    if not isinstance(disabled, list):
+        return False
+    entries = {str(item) for item in disabled}
+    return bool(entries & set(PROVIDER_ALIASES[provider]))
+
+
+def provider_config_problem(state: dict[str, Any], expected: str) -> str | None:
+    if expected not in PROVIDERS:
+        return f"unknown provider {expected!r}"
+    if provider_disabled(state, expected):
+        return f"{expected} dashboard-auth plugin is disabled in plugins.disabled"
+    if expected == "basic":
+        if not state.get("basic_configured"):
+            return "basic username/password hash is not configured; run ./install.sh or ./shelfbox provider set basic"
+        return None
+    if expected == "self-hosted":
+        oidc = state.get("oidc") if isinstance(state.get("oidc"), dict) else {}
+        issuer = str(oidc.get("issuer") or "").strip()
+        client_id = str(oidc.get("client_id") or "").strip()
+        if not issuer or not client_id:
+            return (
+                "self-hosted OIDC requires dashboard.oauth.self_hosted.issuer and client_id; "
+                "run ./shelfbox provider set self-hosted --issuer URL --client-id ID"
+            )
+        try:
+            validate_issuer_url(issuer)
+            validate_client_id(client_id)
+        except ShelfBoxError as exc:
+            return str(exc)
+        return None
+    if expected == "nous":
+        oauth = state.get("oauth") if isinstance(state.get("oauth"), dict) else {}
+        registration = state.get("registration") if isinstance(state.get("registration"), dict) else None
+        if not registration or registration.get("own_client") is not True:
+            return "Nous Webapp registration is missing; run ./shelfbox provider set nous --public-url URL"
+        client_id = str(registration.get("client_id") or "")
+        if not client_id.startswith("agent:") or not registration.get("portal"):
+            return "Nous Webapp registration is invalid; re-run ./shelfbox provider set nous --public-url URL"
+        config_client = str(oauth.get("config_client_id") or oauth.get("client_id") or "").strip()
+        if config_client and config_client != client_id:
+            return "dashboard.oauth.client_id does not match the registered Webapp client; re-run ./shelfbox provider set nous"
+        return None
+    return None
+
+
+def _configured_provider_detail(state: dict[str, Any], expected: str) -> str:
+    if expected == "self-hosted":
+        oidc = state.get("oidc") if isinstance(state.get("oidc"), dict) else {}
+        return f"self-hosted OIDC (issuer={oidc.get('issuer', '')})"
+    if expected == "nous":
+        return "nous OAuth (Nous Portal registration)"
+    return "basic (local-only)"
+
+
+# -- Hermes volume config helpers -----------------------------------------
+
+
+def _hermes_volume_command(
+    project: Project, args: list[str], *, network: str | None = "none"
+) -> list[str]:
+    if not project.compose_file.is_file():
+        raise ShelfBoxError(f"missing compose file: {project.compose_file}")
+    image = current_image_ref(project)
+    if not image:
+        raise ShelfBoxError("cannot determine the Hermes image from .env")
+    volume = project_volume_name(project)
+    if docker(project, "volume", "inspect", volume, timeout=30).returncode != 0:
+        raise ShelfBoxError(
+            f"Hermes data volume {volume} does not exist; run ./install.sh first"
+        )
+    cmd = ["docker", "run", "--rm", "-i"]
+    if network:
+        cmd.extend(["--network", network])
+    cmd.extend(
+        [
+            "--entrypoint",
+            "/opt/hermes/docker/main-wrapper.sh",
+            "-v",
+            f"{volume}:/opt/data",
+            image,
+            *args,
+        ]
+    )
+    return cmd
+
+
+def run_hermes_tool(
+    project: Project,
+    args: list[str],
+    *,
+    input_data: bytes | None = None,
+    timeout: float = 300,
+    network: str | None = "none",
+) -> subprocess.CompletedProcess:
+    return run_cmd(
+        _hermes_volume_command(project, args, network=network),
+        cwd=project.root,
+        input_data=input_data,
+        timeout=timeout,
+    )
+
+
+def _parse_helper_payload(proc: subprocess.CompletedProcess) -> dict[str, Any]:
+    stdout = _decode(proc.stdout)
+    stderr = _decode(proc.stderr)
+    for line in reversed((stderr + "\n" + stdout).splitlines()):
+        if line.startswith(HELPER_ERROR_PREFIX):
+            raise ShelfBoxError(line[len(HELPER_ERROR_PREFIX) :].strip())
+    if proc.returncode != 0:
+        tail = _tail(stderr or stdout)
+        raise ShelfBoxError(f"Hermes configuration helper failed: {tail}")
+    for line in reversed(stdout.splitlines()):
+        if line.startswith(HELPER_JSON_PREFIX):
+            try:
+                payload = json.loads(line[len(HELPER_JSON_PREFIX) :])
+            except ValueError as exc:
+                raise ShelfBoxError("cannot parse Hermes configuration helper output") from exc
+            if isinstance(payload, dict):
+                return payload
+    raise ShelfBoxError("Hermes configuration helper returned no data")
+
+
+def run_hermes_helper(project: Project, payload: dict[str, Any]) -> dict[str, Any]:
+    proc = run_hermes_tool(
+        project,
+        ["python3", "-c", HERMES_HELPER_SCRIPT],
+        input_data=json.dumps(payload).encode("utf-8"),
+        timeout=120,
+    )
+    return _parse_helper_payload(proc)
+
+
+def hermes_command(project: Project, args: list[str], *, timeout: float = 180) -> subprocess.CompletedProcess:
+    return run_hermes_tool(project, ["hermes", *args], timeout=timeout, network=None)
+
+
+def hermes_config_state(project: Project, cid: str | None = None) -> dict[str, Any]:
+    del cid
+    return run_hermes_helper(project, {"action": "state"})
+
+
+def hermes_backup(project: Project) -> None:
+    run_hermes_helper(project, {"action": "backup"})
+
+
+def hermes_restore(project: Project) -> None:
+    run_hermes_helper(project, {"action": "restore"})
+
+
+def hermes_clear_backup(project: Project) -> None:
+    with contextlib.suppress(ShelfBoxError):
+        run_hermes_helper(project, {"action": "clear"})
+
+
+def hermes_apply(project: Project, payload: dict[str, Any]) -> dict[str, Any]:
+    body = dict(payload)
+    body["action"] = "apply"
+    return run_hermes_helper(project, body)
+
+
+def render_caddyfile(
+    domain: str,
+    upstream: str,
+    *,
+    tls_mode: str = "letsencrypt",
+    email: str = "",
+    acme_ca: str = "",
+    cert_path: str = "/etc/caddy/tls/cert.pem",
+    key_path: str = "/etc/caddy/tls/key.pem",
+    http_port: int = DEFAULT_CADDY_HTTP_PORT,
+    https_port: int = DEFAULT_CADDY_HTTPS_PORT,
+) -> str:
+    domain = validate_domain(domain)
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+:\d{1,5}", upstream):
+        raise ShelfBoxError("invalid Caddy upstream address")
+    if tls_mode not in ("letsencrypt", "provided", "internal"):
+        raise ShelfBoxError("invalid Caddy TLS mode")
+    http_port = validate_port_number(http_port, field="Caddy HTTP port")
+    https_port = validate_port_number(https_port, field="Caddy HTTPS port")
+    if http_port == https_port:
+        raise ShelfBoxError("Caddy HTTP and HTTPS ports must differ")
+    if tls_mode == "letsencrypt" and (
+        http_port != DEFAULT_CADDY_HTTP_PORT
+        or https_port != DEFAULT_CADDY_HTTPS_PORT
+    ):
+        raise ShelfBoxError(
+            "Let's Encrypt mode requires host ports 80 and 443; "
+            "use --tls provided or --tls internal with custom ports"
+        )
+    global_lines = ["    admin off"]
+    if http_port != DEFAULT_CADDY_HTTP_PORT:
+        global_lines.append(f"    http_port {http_port}")
+    if https_port != DEFAULT_CADDY_HTTPS_PORT:
+        global_lines.append(f"    https_port {https_port}")
+    if acme_ca:
+        acme_ca = validate_http_url(acme_ca, field="ACME CA URL", allow_loopback_http=True)
+        global_lines.append(f"    acme_ca {acme_ca}")
+    global_lines.extend(
+        [
+            "    servers {",
+            "        protocols h1 h2",
+            "    }",
+        ]
+    )
+    custom_ports = (
+        http_port != DEFAULT_CADDY_HTTP_PORT
+        or https_port != DEFAULT_CADDY_HTTPS_PORT
+    )
+    https_authority = domain if https_port == DEFAULT_CADDY_HTTPS_PORT else f"{domain}:{https_port}"
+    http_authority = domain if http_port == DEFAULT_CADDY_HTTP_PORT else f"{domain}:{http_port}"
+    site_address = f"https://{https_authority}" if custom_ports else domain
+    site_lines = [f"{site_address} {{"]
+    if tls_mode == "letsencrypt":
+        if email:
+            site_lines.append(f"    tls {validate_email(email)}")
+    elif tls_mode == "internal":
+        site_lines.append("    tls internal")
+    else:
+        site_lines.append(f"    tls {cert_path} {key_path}")
+    site_lines.extend(
+        [
+            f"    reverse_proxy {upstream} {{",
+            "        header_up Host {host}",
+            "        header_up X-Real-IP {remote_host}",
+            "    }",
+            "}",
+        ]
+    )
+    if custom_ports:
+        site_lines.extend(
+            [
+                "",
+                f"http://{http_authority} {{",
+                f"    redir https://{https_authority}{{uri}} permanent",
+                "}",
+            ]
+        )
+    return "{\n" + "\n".join(global_lines) + "\n}\n\n" + "\n".join(site_lines) + "\n"
+
+
+def render_tailscale_serve(upstream: str = TAILSCALE_EDGE_UPSTREAM) -> str:
+    parsed = urllib.parse.urlsplit(upstream)
+    if parsed.scheme != "http" or not parsed.hostname or parsed.port != 9120:
+        raise ShelfBoxError("invalid Tailscale Serve upstream")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", parsed.hostname):
+        raise ShelfBoxError("invalid Tailscale Serve upstream host")
+    payload = {
+        "TCP": {"443": {"HTTPS": True}},
+        "Web": {
+            "${TS_CERT_DOMAIN}:443": {
+                "Handlers": {
+                    "/": {"Proxy": upstream},
+                }
+            }
+        },
+    }
+    return json.dumps(payload, indent=2, sort_keys=True) + "\n"
+
+
+def ensure_private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+
+
+def canonical_edge_subnet(subnet: str) -> str:
+    return str(validate_edge_subnet(subnet))
+
+
+def host_route_subnets(paths: tuple[str, ...] = ("/proc/net/route",)) -> list[ipaddress.IPv4Network]:
+    networks: list[ipaddress.IPv4Network] = []
+    for path in paths:
+        try:
+            lines = Path(path).read_text(encoding="ascii", errors="replace").splitlines()
+        except OSError:
+            continue
+        for line in lines[1:]:
+            parts = line.split()
+            if len(parts) < 8:
+                continue
+            dest_hex, mask_hex = parts[1], parts[7]
+            if mask_hex == "00000000":
+                continue
+            try:
+                dest = bytes.fromhex(dest_hex)[::-1]
+                mask = bytes.fromhex(mask_hex)[::-1]
+                network = ipaddress.IPv4Network(
+                    f"{ipaddress.IPv4Address(dest)}/{ipaddress.IPv4Address(mask)}",
+                    strict=False,
+                )
+            except ValueError:
+                continue
+            if network.prefixlen:
+                networks.append(network)
+    return networks
+
+
+def select_edge_subnet(
+    project: Project, requested: str | None = None, *, old_mode: str = "local"
+) -> str:
+    explicit = requested if requested is not None else env_get(project, "SHELBOX_EDGE_SUBNET")
+    explicit = (explicit or "").strip()
+    routes = host_route_subnets()
+    if explicit:
+        canonical = canonical_edge_subnet(explicit)
+        network = ipaddress.IPv4Network(canonical)
+        current = (env_get(project, "SHELBOX_EDGE_SUBNET") or "").strip()
+        reuse_current = (
+            old_mode in ("caddy", "tailscale")
+            and current
+            and canonical_edge_subnet(current) == canonical
+        )
+        if not reuse_current and any(network.overlaps(route) for route in routes):
+            raise ShelfBoxError(
+                f"edge subnet {canonical} overlaps an existing host or container route; "
+                "choose an unused private CIDR with --subnet"
+            )
+        return canonical
+    candidates = [
+        DEFAULT_EDGE_SUBNET,
+        "172.31.0.0/24",
+        *[f"10.{octet}.0.0/24" for octet in range(250, 256)],
+        *[f"192.168.{octet}.0/24" for octet in range(250, 256)],
+    ]
+    for candidate in candidates:
+        network = validate_edge_subnet(candidate)
+        if not any(network.overlaps(route) for route in routes):
+            return str(network)
+    raise ShelfBoxError(
+        "no free private edge subnet was found; choose one explicitly with --subnet CIDR"
+    )
+
+
+def validate_port_number(raw: Any, *, field: str) -> int:
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError) as exc:
+        raise ShelfBoxError(f"{field} must be a number from 1 to 65535") from exc
+    if not 1 <= value <= 65535:
+        raise ShelfBoxError(f"{field} must be a number from 1 to 65535")
+    return value
+
+
+def configured_image(project: Project, env_key: str, default: str) -> str:
+    value = (env_get(project, env_key) or "").strip()
+    if not value:
+        return default
+    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ShelfBoxError(f"{env_key} contains invalid characters")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:@-]+", value):
+        raise ShelfBoxError(f"{env_key} is not a valid container image reference")
+    return value
+
+
+def validate_tls_files(cert_file: Path, key_file: Path) -> tuple[bytes, bytes]:
+    for label, path in (("certificate", cert_file), ("private key", key_file)):
+        if not path.is_file():
+            raise ShelfBoxError(f"TLS {label} file not found: {path}")
+        if path.stat().st_size > 1024 * 1024:
+            raise ShelfBoxError(f"TLS {label} file is too large: {path}")
+    try:
+        cert_bytes = cert_file.read_bytes()
+        key_bytes = key_file.read_bytes()
+    except OSError as exc:
+        raise ShelfBoxError(f"cannot read TLS files: {exc}") from exc
+    try:
+        cert_text = cert_bytes.decode("ascii")
+        key_text = key_bytes.decode("ascii")
+    except UnicodeDecodeError as exc:
+        raise ShelfBoxError("TLS certificate and key files must be PEM text") from exc
+    if "-----BEGIN CERTIFICATE-----" not in cert_text:
+        raise ShelfBoxError("TLS certificate file is not a PEM certificate")
+    if "PRIVATE KEY-----" not in key_text or "-----BEGIN " not in key_text:
+        raise ShelfBoxError("TLS key file is not a PEM private key")
+    try:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        # load_cert_chain needs paths; validation below uses paths, bytes are returned for writing.
+        ctx.load_cert_chain(str(cert_file), str(key_file))
+    except (ssl.SSLError, OSError) as exc:
+        raise ShelfBoxError(f"TLS certificate and key do not form a valid pair: {exc}") from exc
+    return cert_text.encode("ascii"), key_text.encode("ascii")
+
+
+def atomic_write_bytes(path: Path, data: bytes, mode: int = 0o600) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        with open(tmp, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+
+
 # -- container and health helpers -----------------------------------------
 
 
-def container_id(project: Project) -> str | None:
-    proc = compose(project, "ps", "-q", "hermes", timeout=60)
+def service_container_id(project: Project, service: str) -> str | None:
+    proc = compose(project, "ps", "-q", service, timeout=60)
     if proc.returncode != 0:
         return None
     lines = [line.strip() for line in _decode(proc.stdout).splitlines() if line.strip()]
     return lines[0] if lines else None
 
 
-def container_details(project: Project) -> dict[str, Any]:
+def container_id(project: Project) -> str | None:
+    return service_container_id(project, "hermes")
+
+
+def service_container_details(project: Project, service: str) -> dict[str, Any]:
     details: dict[str, Any] = {
         "id": None,
         "running": False,
@@ -318,7 +1566,7 @@ def container_details(project: Project) -> dict[str, Any]:
         "health": "",
         "restarts": None,
     }
-    cid = container_id(project)
+    cid = service_container_id(project, service)
     if not cid:
         return details
     details["id"] = cid
@@ -341,6 +1589,10 @@ def container_details(project: Project) -> dict[str, Any]:
         with contextlib.suppress(ValueError):
             details["restarts"] = int(parts[2].strip())
     return details
+
+
+def container_details(project: Project) -> dict[str, Any]:
+    return service_container_details(project, "hermes")
 
 
 def http_get(port: int, path: str, timeout: float = 5.0) -> tuple[int, str]:
@@ -385,14 +1637,19 @@ def runtime_checks_once(project: Project) -> list[Check]:
                 raw = payload.get("auth_providers")
                 if isinstance(raw, list):
                     providers = [str(item) for item in raw]
-        if auth_required and "basic" in providers:
-            results.append(Check("webapp auth gate", True, "basic auth provider active"))
+        expected = expected_provider(project)
+        if auth_required and expected in providers:
+            if expected == "basic":
+                detail = "basic auth provider active"
+            else:
+                detail = f"{expected} auth provider active"
+            results.append(Check("webapp auth gate", True, detail))
         else:
             results.append(
                 Check(
                     "webapp auth gate",
                     False,
-                    f"auth_required={auth_required!r}, providers={providers}",
+                    f"expected provider {expected!r}; auth_required={auth_required!r}, providers={providers}",
                 )
             )
     else:
@@ -440,7 +1697,7 @@ def stop_service(project: Project, timeout: float = 120.0) -> None:
 
 
 def start_service(project: Project, *, recreate: bool = False) -> None:
-    args = ["up", "-d"]
+    args = ["up", "-d", "--remove-orphans"]
     if recreate:
         args.append("--force-recreate")
     proc = compose(project, *args, timeout=600)
@@ -1374,7 +2631,1773 @@ def apply_update(project: Project, ref: str) -> dict[str, Any]:
     }
 
 
+# -- provider and remote access commands ----------------------------------
+
+
+def _resolve_project_path(project: Project, raw: str) -> Path:
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        path = project.root / path
+    return path
+
+
+def _proc_listener_entries(
+    paths: tuple[str, ...] = ("/proc/net/tcp", "/proc/net/tcp6"),
+) -> list[tuple[str, int]] | None:
+    entries: list[tuple[str, int]] = []
+    found_any = False
+    for path in paths:
+        try:
+            lines = Path(path).read_text(encoding="ascii", errors="replace").splitlines()
+        except OSError:
+            continue
+        found_any = True
+        for line in lines[1:]:
+            parts = line.split()
+            if len(parts) < 4 or parts[3].upper() != "0A":
+                continue
+            try:
+                addr_hex, port_hex = parts[1].split(":")
+                port = int(port_hex, 16)
+                raw = bytes.fromhex(addr_hex)
+                if len(raw) == 4:
+                    addr = str(ipaddress.IPv4Address(raw[::-1]))
+                elif len(raw) == 16:
+                    chunks = [raw[index : index + 4][::-1] for index in range(0, 16, 4)]
+                    addr = str(ipaddress.IPv6Address(b"".join(chunks)))
+                else:
+                    continue
+            except (ValueError, OSError):
+                continue
+            entries.append((addr, port))
+    return entries if found_any else None
+
+
+def host_port_in_use(port: int) -> bool:
+    entries = _proc_listener_entries()
+    if entries is not None:
+        return any(item_port == port for _addr, item_port in entries)
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+            return True
+    except OSError:
+        pass
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("", port))
+        return False
+    except PermissionError:
+        return False
+    except OSError:
+        return True
+
+
+def proc_public_listener_problems(
+    text: str, ports: tuple[int, ...] = (9120, 8642), *, source: str = "host"
+) -> list[str]:
+    problems: list[str] = []
+    for line in text.splitlines()[1:]:
+        parts = line.split()
+        if len(parts) < 4 or parts[3].upper() != "0A":
+            continue
+        try:
+            addr_hex, port_hex = parts[1].split(":")
+            port = int(port_hex, 16)
+            raw = bytes.fromhex(addr_hex)
+            if len(raw) == 4:
+                address = ipaddress.IPv4Address(raw[::-1])
+            elif len(raw) == 16:
+                chunks = [raw[index : index + 4][::-1] for index in range(0, 16, 4)]
+                address = ipaddress.IPv6Address(b"".join(chunks))
+            else:
+                continue
+        except (ValueError, OSError):
+            continue
+        if port in ports and not address.is_loopback:
+            problems.append(f"{source} listener {address}:{port}")
+    return problems
+
+
+def host_public_listener_problems(
+    ports: tuple[int, ...] = (9120, 8642), paths: tuple[str, ...] | None = None
+) -> list[str]:
+    problems: list[str] = []
+    if paths is None:
+        paths = ("/proc/net/tcp", "/proc/net/tcp6")
+    for path in paths:
+        try:
+            text = Path(path).read_text(encoding="ascii", errors="replace")
+        except OSError:
+            continue
+        problems.extend(proc_public_listener_problems(text, ports, source=path))
+    return problems
+
+
+def _docker_port_lines(project: Project, cid: str) -> list[str]:
+    proc = docker(project, "port", cid, timeout=30)
+    if proc.returncode != 0:
+        raise ShelfBoxError("docker port failed")
+    return [line.strip() for line in _decode(proc.stdout).splitlines() if line.strip()]
+
+
+def caddy_host_ports(project: Project) -> tuple[int, int]:
+    http_port = validate_port_number(
+        env_get(project, "SHELBOX_CADDY_HTTP_PORT") or DEFAULT_CADDY_HTTP_PORT,
+        field="Caddy HTTP port",
+    )
+    https_port = validate_port_number(
+        env_get(project, "SHELBOX_CADDY_HTTPS_PORT") or DEFAULT_CADDY_HTTPS_PORT,
+        field="Caddy HTTPS port",
+    )
+    if http_port == https_port:
+        raise ShelfBoxError("Caddy HTTP and HTTPS ports must differ")
+    return http_port, https_port
+
+
+def docker_port_mapping_problems(
+    container_name: str,
+    service: str,
+    lines: list[str],
+    *,
+    mode: str,
+    allowed_public_ports: set[int] | None = None,
+) -> list[str]:
+    allowed_ports = allowed_public_ports or {
+        DEFAULT_CADDY_HTTP_PORT,
+        DEFAULT_CADDY_HTTPS_PORT,
+    }
+    problems: list[str] = []
+    for line in lines:
+        if "->" not in line:
+            problems.append(f"{container_name}: unexpected port mapping {line!r}")
+            continue
+        target, published = line.split("->", 1)
+        target = target.strip()
+        published = published.strip()
+        try:
+            container_port = int(target.split("/", 1)[0])
+        except ValueError:
+            problems.append(f"{container_name}: unexpected port mapping {line!r}")
+            continue
+        host_part = published
+        if host_part.startswith("["):
+            end = host_part.find("]")
+            host = host_part[1:end] if end != -1 else host_part
+        else:
+            host = host_part.rsplit(":", 1)[0] if ":" in host_part else host_part
+        try:
+            loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            loopback = host in ("localhost", "127.0.0.1", "::1")
+        if container_port in (9120, 8642) and not loopback:
+            problems.append(
+                f"{container_name}: public listener {line} exposes container port {container_port}"
+            )
+            continue
+        if loopback:
+            continue
+        if mode == "caddy" and service == "caddy" and container_port in allowed_ports:
+            continue
+        problems.append(f"{container_name}: unexpected public port mapping {line}")
+    return problems
+
+
+def project_compose_name(project: Project) -> str:
+    try:
+        payload = compose_config(project)
+        name = payload.get("name")
+        if isinstance(name, str) and name:
+            return name
+    except ShelfBoxError:
+        pass
+    cleaned = re.sub(r"[^a-z0-9_-]", "", project.root.name.lower())
+    return cleaned or "shelfbox"
+
+
+def public_listener_problems(project: Project, mode: str) -> list[str]:
+    problems: list[str] = []
+    allowed_public = {DEFAULT_CADDY_HTTP_PORT, DEFAULT_CADDY_HTTPS_PORT}
+    if mode == "caddy":
+        try:
+            allowed_public = set(caddy_host_ports(project))
+        except ShelfBoxError as exc:
+            problems.append(str(exc))
+    if shutil.which("docker"):
+        project_name = project_compose_name(project)
+        proc = docker(
+            project,
+            "ps",
+            "-a",
+            "--format",
+            '{{.ID}}|{{.Names}}|{{.Label "com.docker.compose.service"}}',
+            "--filter",
+            f"label=com.docker.compose.project={project_name}",
+            timeout=30,
+        )
+        if proc.returncode == 0:
+            for line in _decode(proc.stdout).splitlines():
+                if not line.strip():
+                    continue
+                parts = line.split("|")
+                cid = parts[0].strip()
+                name = parts[1].strip() if len(parts) > 1 else cid
+                service = parts[2].strip() if len(parts) > 2 else ""
+                try:
+                    lines = _docker_port_lines(project, cid)
+                except ShelfBoxError as exc:
+                    problems.append(f"{name}: {exc}")
+                    continue
+                problems.extend(
+                    docker_port_mapping_problems(
+                        name,
+                        service,
+                        lines,
+                        mode=mode,
+                        allowed_public_ports=allowed_public,
+                    )
+                )
+        else:
+            problems.append("cannot inspect project containers for public ports")
+    problems.extend(host_public_listener_problems())
+    return sorted(set(problems))
+
+
+def compose_volume_name(project: Project, key: str) -> str | None:
+    try:
+        payload = compose_config(project)
+    except ShelfBoxError:
+        return None
+    volumes = payload.get("volumes")
+    if isinstance(volumes, dict):
+        entry = volumes.get(key)
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str) and entry["name"]:
+            return entry["name"]
+        name = payload.get("name")
+        if isinstance(name, str) and name:
+            return f"{name}_{key}"
+        return key
+    return None
+
+
+def remove_aux_volume(project: Project, key: str, name: str | None = None) -> None:
+    volume = name or compose_volume_name(project, key)
+    if not volume:
+        return
+    if docker(project, "volume", "inspect", volume, timeout=30).returncode != 0:
+        return
+    proc = docker(project, "volume", "rm", volume, timeout=120)
+    if proc.returncode != 0:
+        raise ShelfBoxError(
+            f"cannot remove {key} volume {volume}: {_tail(proc.stderr or proc.stdout)}"
+        )
+
+
+def _remove_generated_dir(project: Project, relative: str) -> None:
+    target = project.root / relative
+    if target.exists():
+        shutil.rmtree(target)
+
+
+def _cleanup_private_root(project: Project) -> None:
+    root = project.root / ".shelbox"
+    with contextlib.suppress(OSError):
+        if root.is_dir() and not any(root.iterdir()):
+            root.rmdir()
+
+
+def _restore_project_env(project: Project, old_bytes: bytes, old_mode: int) -> None:
+    atomic_write_bytes(project.env_file, old_bytes, old_mode or 0o600)
+
+
+def _service_running(project: Project, service: str) -> bool:
+    return bool(service_container_details(project, service)["running"])
+
+
+def _profile_stack_running(project: Project, mode: str) -> bool:
+    if bool(container_details(project)["running"]):
+        return True
+    if mode == "caddy":
+        return _service_running(project, "caddy")
+    if mode == "tailscale":
+        return _service_running(project, "tailscale")
+    return False
+
+
+def wait_service_running(
+    project: Project, service: str, *, timeout: float = 45.0, interval: float = 1.0
+) -> None:
+    deadline = time.monotonic() + timeout
+    last_status = "missing"
+    while time.monotonic() < deadline:
+        details = service_container_details(project, service)
+        last_status = str(details.get("status") or "missing")
+        if details["running"] and last_status == "running":
+            return
+        if last_status in ("exited", "dead"):
+            break
+        time.sleep(interval)
+    raise ShelfBoxError(
+        f"{service} container did not stay running (state {last_status}); check logs with ./shelfbox logs"
+    )
+
+
+def wait_tailscale_ready(
+    project: Project, *, timeout: float = 90.0, interval: float = 2.0
+) -> None:
+    deadline = time.monotonic() + timeout
+    needs_login_since: float | None = None
+    last_state = "starting"
+    while time.monotonic() < deadline:
+        details = service_container_details(project, "tailscale")
+        status = str(details.get("status") or "missing")
+        last_state = status
+        if status in ("exited", "dead"):
+            raise ShelfBoxError(
+                "Tailscale container exited before authenticating; check the auth key, "
+                "hostname, and ./shelfbox logs"
+            )
+        if status == "restarting":
+            restarts = details.get("restarts")
+            if isinstance(restarts, int) and restarts >= 2:
+                raise ShelfBoxError(
+                    "Tailscale container is restarting; authentication failed. "
+                    "Check the auth key and hostname, then retry"
+                )
+        elif status == "running" and details.get("id"):
+            cid = str(details["id"])
+            proc = docker(project, "exec", cid, "tailscale", "status", "--json", timeout=15)
+            if proc.returncode == 0:
+                try:
+                    payload = json.loads(_decode(proc.stdout))
+                except ValueError:
+                    payload = {}
+                backend = str(payload.get("BackendState") or "") if isinstance(payload, dict) else ""
+                last_state = backend or "running"
+                if backend == "Running":
+                    serve = docker(
+                        project,
+                        "exec",
+                        cid,
+                        "tailscale",
+                        "serve",
+                        "status",
+                        "--json",
+                        timeout=15,
+                    )
+                    if serve.returncode != 0:
+                        time.sleep(interval)
+                        continue
+                    serve_text = _decode(serve.stdout)
+                    if "funnel" in serve_text.lower() or "AllowFunnel" in serve_text:
+                        raise ShelfBoxError(
+                            "Tailscale Serve reported Funnel configuration; refusing to continue"
+                        )
+                    try:
+                        serve_payload = json.loads(serve_text or "{}")
+                    except ValueError:
+                        serve_payload = {}
+                    if isinstance(serve_payload, dict) and (
+                        serve_payload.get("Web") or serve_payload.get("TCP")
+                    ):
+                        return
+                    time.sleep(interval)
+                    continue
+                if backend == "NeedsLogin":
+                    if needs_login_since is None:
+                        needs_login_since = time.monotonic()
+                    elif time.monotonic() - needs_login_since > 15:
+                        raise ShelfBoxError(
+                            "Tailscale is waiting for login; check the auth key and hostname"
+                        )
+                elif backend == "Stopped":
+                    raise ShelfBoxError("Tailscale daemon is stopped; check ./shelfbox logs")
+        time.sleep(interval)
+    raise ShelfBoxError(
+        f"Tailscale did not become ready within {int(timeout)}s (state {last_state}); "
+        "check the auth key, hostname, and ./shelfbox logs"
+    )
+
+
+def ensure_image_available(project: Project, ref: str) -> None:
+    if not _image_present(project, ref):
+        _pull_image(project, ref)
+
+
+def validate_caddyfile_with_image(
+    project: Project, caddyfile: Path, tls_dir: Path
+) -> None:
+    ensure_image_available(project, configured_image(project, "SHELBOX_CADDY_IMAGE", CADDY_IMAGE))
+    ensure_private_dir(project.root / ".shelbox")
+    with tempfile.TemporaryDirectory(
+        prefix="caddy-validate-", dir=str((project.root / ".shelbox").resolve())
+    ) as tmp:
+        tmp_path = Path(tmp)
+        os.chmod(tmp_path, 0o700)
+        data_dir = tmp_path / "data"
+        config_dir = tmp_path / "config"
+        ensure_private_dir(data_dir)
+        ensure_private_dir(config_dir)
+        cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges:true",
+            "--user",
+            f"{os.getuid()}:{os.getgid()}",
+            "-v",
+            f"{caddyfile}:/etc/caddy/Caddyfile:ro",
+            "-v",
+            f"{tls_dir}:/etc/caddy/tls:ro",
+            "-v",
+            f"{data_dir}:/data",
+            "-v",
+            f"{config_dir}:/config",
+            "-e",
+            "HOME=/config",
+            "-e",
+            "XDG_CONFIG_HOME=/config",
+            "-e",
+            "XDG_DATA_HOME=/data",
+            configured_image(project, "SHELBOX_CADDY_IMAGE", CADDY_IMAGE),
+            "caddy",
+            "validate",
+            "--config",
+            "/etc/caddy/Caddyfile",
+            "--adapter",
+            "caddyfile",
+        ]
+        proc = run_cmd(cmd, cwd=project.root, timeout=120)
+        if proc.returncode != 0:
+            raise ShelfBoxError(
+                "generated Caddy configuration is invalid: "
+                + _tail(proc.stderr or proc.stdout)
+            )
+
+
+def set_provider(
+    project: Project,
+    provider: str,
+    *,
+    public_url: str | None = None,
+    portal_url: str | None = None,
+    name: str | None = None,
+    issuer: str | None = None,
+    client_id: str | None = None,
+    scopes: str | None = None,
+    leeway: Any = None,
+    client_secret: str | None = None,
+    clear_client_secret: bool = False,
+) -> dict[str, Any]:
+    if provider not in PROVIDERS:
+        raise ShelfBoxError(f"unknown provider {provider!r}")
+    mode = remote_mode(project)
+    if provider == "basic" and mode != "local":
+        raise ShelfBoxError(
+            "basic auth is local-only; switch to local first with ./shelfbox remote local"
+        )
+    if not project.compose_file.is_file():
+        raise ShelfBoxError(f"missing compose file: {project.compose_file}")
+    if provider == "nous":
+        if not public_url:
+            raise ShelfBoxError("provider set nous requires --public-url https://host")
+        public_url = validate_public_url(public_url, require_https=True, allow_loopback=False)
+        if mode != "local":
+            configured_url = env_get(project, "SHELBOX_PUBLIC_URL")
+            if configured_url and configured_url.rstrip("/") != public_url:
+                raise ShelfBoxError(
+                    "provider set nous --public-url must match the active remote public URL "
+                    f"{configured_url}; run ./shelfbox remote local first to change it"
+                )
+        if portal_url:
+            portal_url = validate_http_url(
+                portal_url, field="Nous Portal URL", allow_loopback_http=True
+            )
+        if name:
+            if (
+                not name.strip()
+                or len(name) > 128
+                or name.lstrip().startswith("-")
+                or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in name)
+            ):
+                raise ShelfBoxError("--name must be a short label that does not start with '-'")
+            name = name.strip()
+    if provider == "self-hosted":
+        if not issuer:
+            raise ShelfBoxError("provider set self-hosted requires --issuer URL")
+        if not client_id:
+            raise ShelfBoxError("provider set self-hosted requires --client-id ID")
+        issuer = validate_issuer_url(issuer)
+        client_id = validate_client_id(client_id)
+        scopes = validate_scopes(scopes or "openid profile email")
+        if leeway is not None:
+            leeway = validate_leeway(leeway)
+        if clear_client_secret and client_secret is not None:
+            raise ShelfBoxError("--public-client and --client-secret-stdin cannot be combined")
+        if client_secret is not None:
+            client_secret = validate_oidc_secret(client_secret)
+
+    was_running = bool(container_details(project)["running"])
+    old_env_bytes = project.env_file.read_bytes() if project.env_file.is_file() else b""
+    old_mode = (
+        stat.S_IMODE(project.env_file.stat().st_mode)
+        if project.env_file.is_file()
+        else 0o600
+    )
+    hermes_backup(project)
+    try:
+        payload: dict[str, Any] = {"ensure_webapp": True}
+        if provider == "nous":
+            hermes_apply(project, {"ensure_webapp": True})
+            register_args = ["webapp", "register", "--public-url", public_url]
+            if portal_url:
+                register_args.extend(["--portal-url", portal_url])
+            if name:
+                register_args.extend(["--name", name])
+            proc = hermes_command(project, register_args, timeout=240)
+            if proc.returncode != 0:
+                detail = _tail(proc.stderr or proc.stdout, lines=4)
+                raise ShelfBoxError(
+                    "Nous Webapp registration failed: "
+                    + detail
+                    + "; authenticate the Hermes volume with Nous Portal first "
+                    "(for example: docker compose -f compose.yaml run --rm hermes hermes auth add nous)"
+                )
+            registered = hermes_config_state(project)
+            registration = registered.get("registration") if isinstance(registered.get("registration"), dict) else {}
+            reg_client = str(registration.get("client_id") or "")
+            reg_portal = str(registration.get("portal") or "")
+            reg_callback = str(registration.get("callback") or "")
+            if registration.get("own_client") is not True or not reg_client.startswith("agent:") or not reg_portal:
+                raise ShelfBoxError("Nous Webapp registration did not create a valid own client")
+            if reg_callback and reg_callback.rstrip("/") != f"{public_url}/auth/callback":
+                raise ShelfBoxError(
+                    "Nous Webapp registration callback does not match the requested public URL"
+                )
+            payload = {
+                "provider": "nous",
+                "ensure_webapp": True,
+                "public_url": public_url,
+                "nous": {"client_id": reg_client, "portal_url": reg_portal},
+            }
+        elif provider == "self-hosted":
+            oidc: dict[str, Any] = {
+                "issuer": issuer,
+                "client_id": client_id,
+                "scopes": scopes,
+            }
+            if leeway is not None:
+                oidc["id_token_leeway"] = leeway
+            payload = {
+                "provider": "self-hosted",
+                "ensure_webapp": True,
+                "oidc": oidc,
+            }
+            if client_secret is not None:
+                payload["oidc_secret"] = client_secret
+            if clear_client_secret:
+                payload["clear_oidc_secret"] = True
+        else:
+            payload = {
+                "provider": "basic",
+                "ensure_webapp": True,
+                "public_url": "",
+                "trusted_proxies": [],
+            }
+        hermes_apply(project, payload)
+        write_env_values(project, {"SHELBOX_PROVIDER": provider})
+        if was_running:
+            proc = compose(project, "restart", "hermes", timeout=180)
+            if proc.returncode != 0:
+                raise ShelfBoxError(
+                    f"cannot restart service: {_tail(proc.stderr or proc.stdout)}"
+                )
+            checks = verify_runtime(project, timeout=120)
+            failed = [item for item in checks if not item.ok]
+            if failed:
+                details = "; ".join(f"{item.name}: {item.detail}" for item in failed)
+                raise ShelfBoxError(f"service did not pass checks with {provider}: {details}")
+        result = hermes_config_state(project)
+        hermes_clear_backup(project)
+        return result
+    except BaseException as exc:
+        errors: list[str] = []
+        with contextlib.suppress(Exception):
+            hermes_restore(project)
+        with contextlib.suppress(Exception):
+            _restore_project_env(project, old_env_bytes, old_mode)
+        if was_running:
+            with contextlib.suppress(Exception):
+                compose(project, "restart", "hermes", timeout=180)
+        hermes_clear_backup(project)
+        message = f"provider setup failed: {exc}"
+        if errors:
+            message += "; rollback notes: " + "; ".join(errors)
+        else:
+            message += "; previous configuration restored"
+        if isinstance(exc, Exception):
+            raise ShelfBoxError(message) from exc
+        exc.add_note(message)
+        raise
+
+
+def provider_show(project: Project) -> dict[str, Any]:
+    expected = expected_provider(project)
+    state = hermes_config_state(project)
+    return {
+        "expected": expected,
+        "problem": provider_config_problem(state, expected),
+        "state": state,
+    }
+
+
+def format_provider_show(data: dict[str, Any]) -> str:
+    state = data["state"]
+    expected = data["expected"]
+    oidc = state.get("oidc") if isinstance(state.get("oidc"), dict) else {}
+    oauth = state.get("oauth") if isinstance(state.get("oauth"), dict) else {}
+    registration = state.get("registration") if isinstance(state.get("registration"), dict) else None
+    lines = [
+        f"Provider      : {expected}",
+        f"Status        : {'ready' if not data.get('problem') else 'configuration problem: ' + str(data['problem'])}",
+    ]
+    if expected == "self-hosted":
+        lines.append(f"OIDC issuer   : {oidc.get('issuer', '')}")
+        lines.append(f"OIDC client   : {oidc.get('client_id', '')}")
+        lines.append(f"OIDC scopes   : {oidc.get('scopes', '')}")
+        lines.append(
+            f"Client secret : {'configured' if oidc.get('secret_present') else 'not configured (public client)'}"
+        )
+    elif expected == "nous":
+        lines.append(f"Nous client   : {oauth.get('client_id', '')}")
+        lines.append(f"Nous portal   : {oauth.get('portal_url', '')}")
+        if registration:
+            lines.append(f"Callback URL  : {registration.get('callback', '')}")
+    webapp = state.get("webapp") if isinstance(state.get("webapp"), dict) else {}
+    lines.append(f"Webapp URL    : {webapp.get('public_url') or 'local loopback only'}")
+    lines.append(f"Trusted proxies: {state.get('trusted_proxies') or []}")
+    return "\n".join(lines)
+
+
+def _require_real_provider(project: Project, public_url: str) -> dict[str, Any]:
+    expected = expected_provider(project)
+    if expected == "basic":
+        raise ShelfBoxError(
+            "remote access requires a real auth provider; run ./shelfbox provider set "
+            "self-hosted ... or ./shelfbox provider set nous --public-url ... first"
+        )
+    state = hermes_config_state(project)
+    problem = provider_config_problem(state, expected)
+    if problem:
+        raise ShelfBoxError(f"remote access requires a valid {expected} provider: {problem}")
+    if expected == "nous":
+        registration = state.get("registration") if isinstance(state.get("registration"), dict) else {}
+        callback = str(registration.get("callback") or "").rstrip("/")
+        expected_callback = f"{public_url}/auth/callback"
+        if callback != expected_callback:
+            raise ShelfBoxError(
+                "Nous registration callback does not match this public URL; re-run "
+                f"./shelfbox provider set nous --public-url {public_url}"
+            )
+    return state
+
+
+def _resolve_caddy_dir(project: Project) -> Path:
+    return project.root / CADDY_DIR
+
+
+def _resolve_tailscale_dir(project: Project) -> Path:
+    return project.root / TAILSCALE_DIR
+
+
+def prepare_caddy_files(
+    project: Project,
+    *,
+    domain: str,
+    tls_mode: str,
+    email: str = "",
+    acme_ca: str = "",
+    cert_file: str | None = None,
+    key_file: str | None = None,
+    upstream: str = CADDY_EDGE_UPSTREAM,
+    http_port: int = DEFAULT_CADDY_HTTP_PORT,
+    https_port: int = DEFAULT_CADDY_HTTPS_PORT,
+    validate: bool = True,
+) -> Path:
+    domain = validate_domain(domain)
+    if tls_mode not in ("letsencrypt", "provided", "internal"):
+        raise ShelfBoxError("TLS mode must be letsencrypt, provided, or internal")
+    http_port = validate_port_number(http_port, field="Caddy HTTP port")
+    https_port = validate_port_number(https_port, field="Caddy HTTPS port")
+    if http_port == https_port:
+        raise ShelfBoxError("Caddy HTTP and HTTPS ports must differ")
+    if tls_mode == "letsencrypt" and (
+        http_port != DEFAULT_CADDY_HTTP_PORT
+        or https_port != DEFAULT_CADDY_HTTPS_PORT
+    ):
+        raise ShelfBoxError(
+            "Let's Encrypt mode requires host ports 80 and 443; "
+            "use --tls provided or --tls internal with custom ports"
+        )
+    if tls_mode == "provided":
+        if not cert_file or not key_file:
+            raise ShelfBoxError("--tls provided requires --cert-file and --key-file")
+        cert_bytes, key_bytes = validate_tls_files(
+            _resolve_project_path(project, cert_file),
+            _resolve_project_path(project, key_file),
+        )
+    else:
+        cert_bytes = key_bytes = None
+        if cert_file or key_file:
+            raise ShelfBoxError("--cert-file/--key-file are only valid with --tls provided")
+    if tls_mode == "letsencrypt":
+        if email:
+            email = validate_email(email)
+        if acme_ca:
+            acme_ca = validate_http_url(
+                acme_ca, field="ACME CA URL", allow_loopback_http=True
+            )
+    else:
+        if email or acme_ca:
+            raise ShelfBoxError("--email and --acme-ca are only valid with --tls letsencrypt")
+
+    content = render_caddyfile(
+        domain,
+        upstream,
+        tls_mode=tls_mode,
+        email=email,
+        acme_ca=acme_ca,
+        http_port=http_port,
+        https_port=https_port,
+    )
+    ensure_private_dir(project.root / ".shelbox")
+    caddy_dir = _resolve_caddy_dir(project)
+    ensure_private_dir(caddy_dir)
+    data_dir = caddy_dir / "data"
+    config_dir = caddy_dir / "config"
+    tls_dir = caddy_dir / "tls"
+    ensure_private_dir(data_dir)
+    ensure_private_dir(config_dir)
+    ensure_private_dir(tls_dir)
+
+    if validate:
+        temp_dir = Path(
+            tempfile.mkdtemp(prefix="caddy-config-", dir=str(project.root / ".shelbox"))
+        )
+        try:
+            os.chmod(temp_dir, 0o700)
+            temp_tls = temp_dir / "tls"
+            ensure_private_dir(temp_tls)
+            temp_caddyfile = temp_dir / "Caddyfile"
+            atomic_write(temp_caddyfile, content, mode=0o600)
+            if cert_bytes is not None and key_bytes is not None:
+                atomic_write_bytes(temp_tls / "cert.pem", cert_bytes, 0o600)
+                atomic_write_bytes(temp_tls / "key.pem", key_bytes, 0o600)
+            validate_caddyfile_with_image(project, temp_caddyfile, temp_tls)
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    atomic_write(caddy_dir / "Caddyfile", content, mode=0o600)
+    cert_path = tls_dir / "cert.pem"
+    key_path = tls_dir / "key.pem"
+    if cert_bytes is not None and key_bytes is not None:
+        atomic_write_bytes(cert_path, cert_bytes, 0o600)
+        atomic_write_bytes(key_path, key_bytes, 0o600)
+    else:
+        for stale in (cert_path, key_path):
+            with contextlib.suppress(OSError):
+                stale.unlink()
+    return caddy_dir / "Caddyfile"
+
+
+def _snapshot_file(path: Path) -> dict[str, Any] | None:
+    if not path.is_file():
+        return None
+    return {
+        "data": path.read_bytes(),
+        "mode": stat.S_IMODE(path.stat().st_mode),
+    }
+
+
+def _restore_file(path: Path, snapshot: dict[str, Any] | None) -> None:
+    if snapshot is None:
+        with contextlib.suppress(OSError):
+            path.unlink()
+    else:
+        atomic_write_bytes(path, snapshot["data"], snapshot["mode"])
+
+
+def _write_remote_env(
+    project: Project,
+    *,
+    mode: str,
+    public_url: str,
+    subnet: str,
+    extra_values: dict[str, str],
+    extra_remove: tuple[str, ...] = (),
+) -> None:
+    values = {
+        "SHELBOX_REMOTE_MODE": mode,
+        "SHELBOX_PUBLIC_URL": public_url,
+        "SHELBOX_EDGE_SUBNET": subnet,
+    }
+    values.update(extra_values)
+    remove = set(extra_remove)
+    remove.update({"SHELBOX_PROXY_EDGE_IP", "SHELBOX_HERMES_EDGE_IP"})
+    if mode == "caddy":
+        values["COMPOSE_FILE"] = "compose.yaml:compose.caddy.yaml"
+        values["SHELBOX_HOST_UID"] = str(os.getuid())
+        values["SHELBOX_HOST_GID"] = str(os.getgid())
+        remove.update(
+            {
+                "SHELBOX_TAILSCALE_HOSTNAME",
+                "SHELBOX_CADDY_ACME_EMAIL",
+                "SHELBOX_CADDY_ACME_CA",
+            }
+        )
+    else:
+        values["COMPOSE_FILE"] = "compose.yaml:compose.tailscale.yaml"
+        for key in (
+            "SHELBOX_HOST_UID",
+            "SHELBOX_HOST_GID",
+            "SHELBOX_CADDY_DOMAIN",
+            "SHELBOX_CADDY_TLS_MODE",
+            "SHELBOX_CADDY_ACME_EMAIL",
+            "SHELBOX_CADDY_ACME_CA",
+            "SHELBOX_CADDY_HTTP_PORT",
+            "SHELBOX_CADDY_HTTPS_PORT",
+        ):
+            remove.add(key)
+    # write_env_values appends values after processing removals, so optional keys
+    # present in values are restored while absent optional keys are dropped.
+    write_env_values(project, values, remove=sorted(remove))
+
+
+def apply_remote_caddy(
+    project: Project,
+    *,
+    domain: str,
+    tls_mode: str = "letsencrypt",
+    email: str = "",
+    acme_ca: str = "",
+    cert_file: str | None = None,
+    key_file: str | None = None,
+    subnet: str | None = None,
+    http_port: int | None = None,
+    https_port: int | None = None,
+) -> dict[str, Any]:
+    domain = validate_domain(domain)
+    old_mode = remote_mode(project)
+    canonical_subnet = select_edge_subnet(project, subnet, old_mode=old_mode)
+    http_port = validate_port_number(
+        http_port
+        if http_port is not None
+        else (env_get(project, "SHELBOX_CADDY_HTTP_PORT") or DEFAULT_CADDY_HTTP_PORT),
+        field="Caddy HTTP port",
+    )
+    https_port = validate_port_number(
+        https_port
+        if https_port is not None
+        else (env_get(project, "SHELBOX_CADDY_HTTPS_PORT") or DEFAULT_CADDY_HTTPS_PORT),
+        field="Caddy HTTPS port",
+    )
+    if http_port == https_port:
+        raise ShelfBoxError("Caddy HTTP and HTTPS ports must differ")
+    if tls_mode == "letsencrypt" and (
+        http_port != DEFAULT_CADDY_HTTP_PORT
+        or https_port != DEFAULT_CADDY_HTTPS_PORT
+    ):
+        raise ShelfBoxError(
+            "Let's Encrypt mode requires host ports 80 and 443; "
+            "use --tls provided or --tls internal with custom ports"
+        )
+    https_authority = domain if https_port == DEFAULT_CADDY_HTTPS_PORT else f"{domain}:{https_port}"
+    public_url = validate_public_url(
+        f"https://{https_authority}", require_https=True, allow_loopback=False
+    )
+    _require_real_provider(project, public_url)
+    old_caddy_running = _service_running(project, "caddy") if old_mode == "caddy" else False
+    for port in (http_port, https_port):
+        if host_port_in_use(port) and not old_caddy_running:
+            raise ShelfBoxError(
+                f"host port {port} is already in use; stop the process using it before enabling Caddy"
+            )
+
+    old_env_bytes = project.env_file.read_bytes() if project.env_file.is_file() else b""
+    old_env_mode = (
+        stat.S_IMODE(project.env_file.stat().st_mode)
+        if project.env_file.is_file()
+        else 0o600
+    )
+    was_running = _profile_stack_running(project, old_mode)
+    old_tailscale_volume = (
+        compose_volume_name(project, "tailscale-state") if old_mode == "tailscale" else None
+    )
+    caddy_dir = _resolve_caddy_dir(project)
+    caddy_dir_existed = caddy_dir.exists()
+    old_files = {
+        "Caddyfile": _snapshot_file(caddy_dir / "Caddyfile"),
+        "cert": _snapshot_file(caddy_dir / "tls" / "cert.pem"),
+        "key": _snapshot_file(caddy_dir / "tls" / "key.pem"),
+    }
+    hermes_backup(project)
+    env_written = False
+    old_profile_stopped = False
+    try:
+        caddyfile = prepare_caddy_files(
+            project,
+            domain=domain,
+            tls_mode=tls_mode,
+            email=email,
+            acme_ca=acme_ca,
+            cert_file=cert_file,
+            key_file=key_file,
+            upstream=CADDY_EDGE_UPSTREAM,
+            http_port=http_port,
+            https_port=https_port,
+            validate=True,
+        )
+        if old_mode != "local" and old_mode != "caddy":
+            old_profile_stopped = True
+            proc = compose(project, "down", "--remove-orphans", timeout=300)
+            if proc.returncode != 0:
+                raise ShelfBoxError(
+                    "cannot stop previous remote-access profile: "
+                    + _tail(proc.stderr or proc.stdout)
+                )
+        hermes_apply(
+            project,
+            {
+                "public_url": public_url,
+                "trusted_proxies": [canonical_subnet],
+                "ensure_webapp": True,
+            },
+        )
+        _write_remote_env(
+            project,
+            mode="caddy",
+            public_url=public_url,
+            subnet=canonical_subnet,
+            extra_values={
+                "SHELBOX_CADDY_DOMAIN": domain,
+                "SHELBOX_CADDY_TLS_MODE": tls_mode,
+                "SHELBOX_CADDY_HTTP_PORT": str(http_port),
+                "SHELBOX_CADDY_HTTPS_PORT": str(https_port),
+                **({"SHELBOX_CADDY_ACME_EMAIL": email} if email else {}),
+                **({"SHELBOX_CADDY_ACME_CA": acme_ca} if acme_ca else {}),
+            },
+        )
+        env_written = True
+        start_service(project, recreate=True)
+        wait_service_running(project, "caddy", timeout=45)
+        checks = verify_runtime(project, timeout=180)
+        failed = [item for item in checks if not item.ok]
+        if failed:
+            details = "; ".join(f"{item.name}: {item.detail}" for item in failed)
+            raise ShelfBoxError(f"service did not pass checks after enabling Caddy: {details}")
+        hermes_clear_backup(project)
+        warnings: list[str] = []
+        if old_mode == "tailscale":
+            _remove_generated_dir(project, TAILSCALE_DIR)
+            try:
+                remove_aux_volume(project, "tailscale-state", old_tailscale_volume)
+            except ShelfBoxError as exc:
+                warnings.append(str(exc))
+        else:
+            _remove_generated_dir(project, TAILSCALE_DIR)
+            if old_mode == "local" and old_tailscale_volume:
+                with contextlib.suppress(ShelfBoxError):
+                    remove_aux_volume(project, "tailscale-state", old_tailscale_volume)
+        _cleanup_private_root(project)
+        return {
+            "mode": "caddy",
+            "domain": domain,
+            "public_url": public_url,
+            "subnet": canonical_subnet,
+            "http_port": http_port,
+            "https_port": https_port,
+            "caddyfile": str(caddyfile),
+            "warnings": warnings,
+        }
+    except BaseException as exc:
+        if env_written:
+            with contextlib.suppress(Exception):
+                compose(project, "down", "--remove-orphans", timeout=300)
+        with contextlib.suppress(Exception):
+            hermes_restore(project)
+        with contextlib.suppress(Exception):
+            _restore_project_env(project, old_env_bytes, old_env_mode)
+        with contextlib.suppress(Exception):
+            _restore_file(caddy_dir / "Caddyfile", old_files["Caddyfile"])
+        with contextlib.suppress(Exception):
+            _restore_file(caddy_dir / "tls" / "cert.pem", old_files["cert"])
+        with contextlib.suppress(Exception):
+            _restore_file(caddy_dir / "tls" / "key.pem", old_files["key"])
+        if old_mode != "caddy" and not caddy_dir_existed:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(caddy_dir, ignore_errors=True)
+        _cleanup_private_root(project)
+        if was_running:
+            with contextlib.suppress(Exception):
+                start_service(project, recreate=True)
+        elif not env_written and not old_profile_stopped:
+            with contextlib.suppress(Exception):
+                compose(project, "down", "--remove-orphans", timeout=300)
+        hermes_clear_backup(project)
+        message = f"remote caddy setup failed: {exc}; previous configuration restored"
+        if isinstance(exc, Exception):
+            raise ShelfBoxError(message) from exc
+        exc.add_note(message)
+        raise
+
+
+def write_tailscale_auth_key(project: Project, auth_key: str) -> None:
+    proc = compose(
+        project,
+        "--profile",
+        "tailscale-key",
+        "run",
+        "--rm",
+        "--no-deps",
+        "-T",
+        "tailscale-key",
+        input_data=auth_key.encode("utf-8"),
+        timeout=120,
+    )
+    if proc.returncode != 0:
+        raise ShelfBoxError(
+            "cannot store the Tailscale auth key in the sidecar volume: "
+            + _tail(proc.stderr or proc.stdout)
+        )
+
+
+def check_tailscale_tun() -> None:
+    tun_path = Path("/dev/net/tun")
+    try:
+        tun_mode = tun_path.stat().st_mode
+    except OSError as exc:
+        raise ShelfBoxError("Tailscale TUN mode requires /dev/net/tun on the host") from exc
+    if not stat.S_ISCHR(tun_mode):
+        raise ShelfBoxError("/dev/net/tun is not a character device")
+
+
+def apply_remote_tailscale(
+    project: Project,
+    *,
+    hostname: str,
+    auth_key: str,
+    public_url: str,
+    subnet: str | None = None,
+) -> dict[str, Any]:
+    hostname = validate_tailscale_hostname(hostname)
+    auth_key = validate_tailscale_auth_key(auth_key)
+    public_url = validate_public_url_for_hostname(public_url, hostname)
+    check_tailscale_tun()
+    old_mode = remote_mode(project)
+    canonical_subnet = select_edge_subnet(project, subnet, old_mode=old_mode)
+    _require_real_provider(project, public_url)
+    old_env_bytes = project.env_file.read_bytes() if project.env_file.is_file() else b""
+    old_env_mode = (
+        stat.S_IMODE(project.env_file.stat().st_mode)
+        if project.env_file.is_file()
+        else 0o600
+    )
+    was_running = _profile_stack_running(project, old_mode)
+    old_tailscale_volume = (
+        compose_volume_name(project, "tailscale-state") if old_mode == "tailscale" else None
+    )
+    tailscale_volume_for_rollback = old_tailscale_volume or (
+        f"{project_compose_name(project)}_tailscale-state"
+    )
+    tailscale_dir = _resolve_tailscale_dir(project)
+    tailscale_dir_existed = tailscale_dir.exists()
+    old_serve = _snapshot_file(tailscale_dir / "serve.json")
+    hermes_backup(project)
+    env_written = False
+    old_profile_stopped = False
+    try:
+        ensure_private_dir(project.root / ".shelbox")
+        ensure_private_dir(tailscale_dir)
+        atomic_write(
+            tailscale_dir / "serve.json",
+            render_tailscale_serve(TAILSCALE_EDGE_UPSTREAM),
+            mode=0o600,
+        )
+        if old_mode != "local" and old_mode != "tailscale":
+            old_profile_stopped = True
+            proc = compose(project, "down", "--remove-orphans", timeout=300)
+            if proc.returncode != 0:
+                raise ShelfBoxError(
+                    "cannot stop previous remote-access profile: "
+                    + _tail(proc.stderr or proc.stdout)
+                )
+        _write_remote_env(
+            project,
+            mode="tailscale",
+            public_url=public_url,
+            subnet=canonical_subnet,
+            extra_values={"SHELBOX_TAILSCALE_HOSTNAME": hostname},
+        )
+        env_written = True
+        ensure_image_available(
+            project, configured_image(project, "SHELBOX_TAILSCALE_IMAGE", TAILSCALE_IMAGE)
+        )
+        write_tailscale_auth_key(project, auth_key)
+        hermes_apply(
+            project,
+            {
+                "public_url": public_url,
+                "trusted_proxies": [canonical_subnet],
+                "ensure_webapp": True,
+            },
+        )
+        start_service(project, recreate=True)
+        wait_tailscale_ready(project, timeout=90)
+        checks = verify_runtime(project, timeout=180)
+        failed = [item for item in checks if not item.ok]
+        if failed:
+            details = "; ".join(f"{item.name}: {item.detail}" for item in failed)
+            raise ShelfBoxError(
+                f"service did not pass checks after enabling Tailscale: {details}"
+            )
+        hermes_clear_backup(project)
+        warnings: list[str] = []
+        if old_mode != "tailscale":
+            _remove_generated_dir(project, CADDY_DIR)
+        else:
+            _remove_generated_dir(project, CADDY_DIR)
+        _cleanup_private_root(project)
+        return {
+            "mode": "tailscale",
+            "hostname": hostname,
+            "public_url": public_url,
+            "subnet": canonical_subnet,
+            "serve_config": str(tailscale_dir / "serve.json"),
+            "warnings": warnings,
+        }
+    except BaseException as exc:
+        if env_written:
+            with contextlib.suppress(Exception):
+                compose(project, "down", "--remove-orphans", timeout=300)
+        with contextlib.suppress(Exception):
+            hermes_restore(project)
+        with contextlib.suppress(Exception):
+            _restore_project_env(project, old_env_bytes, old_env_mode)
+        with contextlib.suppress(Exception):
+            _restore_file(tailscale_dir / "serve.json", old_serve)
+        if old_mode != "tailscale" and not tailscale_dir_existed:
+            with contextlib.suppress(OSError):
+                shutil.rmtree(tailscale_dir, ignore_errors=True)
+        _cleanup_private_root(project)
+        if was_running:
+            with contextlib.suppress(Exception):
+                start_service(project, recreate=True)
+        elif not env_written and not old_profile_stopped:
+            with contextlib.suppress(Exception):
+                compose(project, "down", "--remove-orphans", timeout=300)
+        if old_mode != "tailscale":
+            with contextlib.suppress(ShelfBoxError):
+                remove_aux_volume(
+                    project, "tailscale-state", tailscale_volume_for_rollback
+                )
+        hermes_clear_backup(project)
+        message = f"remote Tailscale setup failed: {exc}; previous configuration restored"
+        if isinstance(exc, Exception):
+            raise ShelfBoxError(message) from exc
+        exc.add_note(message)
+        raise
+
+
+def apply_remote_local(project: Project) -> dict[str, Any]:
+    old_mode = remote_mode(project)
+    old_env_bytes = project.env_file.read_bytes() if project.env_file.is_file() else b""
+    old_env_mode = (
+        stat.S_IMODE(project.env_file.stat().st_mode)
+        if project.env_file.is_file()
+        else 0o600
+    )
+    was_running = (
+        bool(container_details(project)["running"])
+        or _service_running(project, "caddy")
+        or _service_running(project, "tailscale")
+    )
+    old_tailscale_volume = (
+        compose_volume_name(project, "tailscale-state") if old_mode == "tailscale" else None
+    )
+    hermes_backup(project)
+    try:
+        hermes_apply(
+            project,
+            {
+                "public_url": "",
+                "trusted_proxies": [],
+                "ensure_webapp": True,
+            },
+        )
+        if old_mode != "local":
+            proc = compose(project, "down", "--remove-orphans", timeout=300)
+            if proc.returncode != 0:
+                raise ShelfBoxError(
+                    "cannot stop remote access services: "
+                    + _tail(proc.stderr or proc.stdout)
+                )
+        write_env_values(project, {"SHELBOX_REMOTE_MODE": "local"}, remove=REMOTE_ENV_KEYS)
+        warnings: list[str] = []
+        if old_mode != "local":
+            if was_running:
+                start_service(project)
+                checks = verify_runtime(project, timeout=180)
+                failed = [item for item in checks if not item.ok]
+                if failed:
+                    details = "; ".join(f"{item.name}: {item.detail}" for item in failed)
+                    raise ShelfBoxError(
+                        f"service did not pass checks after returning to local mode: {details}"
+                    )
+            if old_mode == "tailscale":
+                try:
+                    remove_aux_volume(project, "tailscale-state", old_tailscale_volume)
+                except ShelfBoxError as exc:
+                    warnings.append(str(exc))
+            _remove_generated_dir(project, CADDY_DIR)
+            _remove_generated_dir(project, TAILSCALE_DIR)
+            _cleanup_private_root(project)
+        else:
+            _remove_generated_dir(project, CADDY_DIR)
+            _remove_generated_dir(project, TAILSCALE_DIR)
+            _cleanup_private_root(project)
+            if was_running:
+                proc = compose(project, "restart", "hermes", timeout=180)
+                if proc.returncode != 0:
+                    raise ShelfBoxError(
+                        "cannot restart service: " + _tail(proc.stderr or proc.stdout)
+                    )
+                checks = verify_runtime(project, timeout=120)
+                failed = [item for item in checks if not item.ok]
+                if failed:
+                    details = "; ".join(f"{item.name}: {item.detail}" for item in failed)
+                    raise ShelfBoxError(f"service did not pass checks in local mode: {details}")
+        hermes_clear_backup(project)
+        return {"mode": "local", "warnings": warnings}
+    except BaseException as exc:
+        with contextlib.suppress(Exception):
+            hermes_restore(project)
+        with contextlib.suppress(Exception):
+            _restore_project_env(project, old_env_bytes, old_env_mode)
+        if old_mode != "local":
+            if was_running:
+                with contextlib.suppress(Exception):
+                    start_service(project, recreate=True)
+            else:
+                with contextlib.suppress(Exception):
+                    compose(project, "down", "--remove-orphans", timeout=300)
+        elif was_running:
+            with contextlib.suppress(Exception):
+                compose(project, "restart", "hermes", timeout=180)
+        hermes_clear_backup(project)
+        message = f"switching to local mode failed: {exc}; previous configuration restored"
+        if isinstance(exc, Exception):
+            raise ShelfBoxError(message) from exc
+        exc.add_note(message)
+        raise
+
+
 # -- doctor / status -------------------------------------------------------
+
+
+def _mode_string(mode: int | None) -> str:
+    return f"{mode:04o}" if isinstance(mode, int) else "unknown"
+
+
+def remote_file_permission_problems(project: Project) -> list[str]:
+    root = project.root / ".shelbox"
+    if not root.exists():
+        return []
+    problems: list[str] = []
+    if not root.is_dir() or root.is_symlink():
+        return [".shelbox is not a private directory"]
+    for path in sorted([root, *root.rglob("*")]):
+        try:
+            info = path.lstat()
+        except OSError as exc:
+            problems.append(f"cannot stat {path}: {exc}")
+            continue
+        if stat.S_ISLNK(info.st_mode):
+            problems.append(f"{path} must not be a symlink")
+            continue
+        mode = stat.S_IMODE(info.st_mode)
+        if mode & 0o077:
+            kind = "directory" if path.is_dir() else "file"
+            problems.append(
+                f"{path.relative_to(project.root)} ({kind}) mode {mode:04o}; expected owner-only"
+            )
+    return problems
+
+
+def _contains_funnel_key(value: Any) -> bool:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if "funnel" in str(key).lower() or _contains_funnel_key(item):
+                return True
+        return False
+    if isinstance(value, list):
+        return any(_contains_funnel_key(item) for item in value)
+    return isinstance(value, str) and "funnel" in value.lower()
+
+
+def _caddy_expected_ports(lines: list[str]) -> set[int]:
+    ports: set[int] = set()
+    for line in lines:
+        if "->" not in line:
+            continue
+        target, published = line.split("->", 1)
+        port_text = target.strip().split("/", 1)[0]
+        if not port_text.isdigit():
+            continue
+        published = published.strip()
+        host = published
+        if host.startswith("["):
+            end = host.find("]")
+            host = host[1:end] if end != -1 else host
+        else:
+            host = host.rsplit(":", 1)[0] if ":" in host else host
+        try:
+            loopback = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            loopback = host in ("localhost", "127.0.0.1", "::1")
+        if not loopback:
+            ports.add(int(port_text))
+    return ports
+
+
+def remote_mode_config_problems(project: Project, state: dict[str, Any], mode: str) -> list[str]:
+    problems: list[str] = []
+    actual_compose = (env_get(project, "COMPOSE_FILE") or "").strip()
+    expected_files = {
+        "local": None,
+        "caddy": "compose.yaml:compose.caddy.yaml",
+        "tailscale": "compose.yaml:compose.tailscale.yaml",
+    }
+    expected_compose = expected_files[mode]
+    if mode == "local":
+        if actual_compose not in ("", "compose.yaml"):
+            problems.append(f"COMPOSE_FILE={actual_compose!r} conflicts with local mode")
+    elif actual_compose != expected_compose:
+        problems.append(
+            f"COMPOSE_FILE is {actual_compose or 'unset'!r}; expected {expected_compose!r}"
+        )
+
+    if mode == "local":
+        for stale in (CADDY_DIR, TAILSCALE_DIR):
+            if (project.root / stale).exists():
+                problems.append(f"{stale} remains in local mode; run ./shelfbox remote local")
+        return problems
+
+    raw_subnet = (env_get(project, "SHELBOX_EDGE_SUBNET") or "").strip()
+    expected_subnet = ""
+    try:
+        expected_subnet = canonical_edge_subnet(raw_subnet)
+    except ShelfBoxError as exc:
+        problems.append(str(exc))
+    public_url = (env_get(project, "SHELBOX_PUBLIC_URL") or "").strip()
+    if not public_url:
+        problems.append("SHELBOX_PUBLIC_URL is missing")
+    override_name = "compose.caddy.yaml" if mode == "caddy" else "compose.tailscale.yaml"
+    override_path = project.root / override_name
+    if not override_path.is_file():
+        problems.append(f"{override_name} is missing")
+    else:
+        text = override_path.read_text(encoding="utf-8")
+        if "hermes-edge" not in text or "aliases:" not in text:
+            problems.append(
+                f"{override_name} is missing the edge-only hermes-edge network alias"
+            )
+        for needle, label in (
+            ("cap_drop:", "capability drop"),
+            ("no-new-privileges:true", "no-new-privileges"),
+        ):
+            if needle not in text:
+                problems.append(f"{override_name} is missing {label}")
+        for needle, label in (
+            ("privileged: true", "privileged"),
+            ("privileged:true", "privileged"),
+            ("network_mode: host", "host network mode"),
+            ("docker.sock", "Docker socket mount"),
+        ):
+            if needle in text:
+                problems.append(f"{override_name} contains forbidden {label}")
+    if mode == "caddy":
+        if override_path.is_file():
+            text = override_path.read_text(encoding="utf-8")
+            if "NET_BIND_SERVICE" not in text:
+                problems.append("compose.caddy.yaml is missing NET_BIND_SERVICE")
+            if "SHELBOX_HOST_UID" not in text:
+                problems.append("compose.caddy.yaml does not pin the host UID")
+            for key in ("SHELBOX_CADDY_HTTP_PORT", "SHELBOX_CADDY_HTTPS_PORT"):
+                if key not in text:
+                    problems.append(f"compose.caddy.yaml does not honor {key}")
+        try:
+            caddy_http_port, caddy_https_port = caddy_host_ports(project)
+        except ShelfBoxError as exc:
+            caddy_http_port = DEFAULT_CADDY_HTTP_PORT
+            caddy_https_port = DEFAULT_CADDY_HTTPS_PORT
+            problems.append(str(exc))
+        caddy_dir = project.root / CADDY_DIR
+        caddyfile = caddy_dir / "Caddyfile"
+        if not caddyfile.is_file():
+            problems.append(f"{CADDY_DIR}/Caddyfile is missing")
+        else:
+            content = caddyfile.read_text(encoding="utf-8")
+            if "admin off" not in content:
+                problems.append("Caddyfile does not disable the admin API")
+            expected_upstream = f"reverse_proxy {CADDY_EDGE_UPSTREAM}"
+            if expected_upstream not in content:
+                problems.append(
+                    f"Caddyfile must proxy via the edge-only alias {CADDY_EDGE_UPSTREAM}"
+                )
+            if "reverse_proxy hermes:9120" in content:
+                problems.append(
+                    "Caddyfile uses the Compose service name and can bypass the bounded edge network"
+                )
+            expected_domain = env_get(project, "SHELBOX_CADDY_DOMAIN") or ""
+            if not expected_domain:
+                problems.append("SHELBOX_CADDY_DOMAIN is missing")
+            else:
+                try:
+                    validate_domain(expected_domain)
+                except ShelfBoxError as exc:
+                    problems.append(str(exc))
+                expected_authority = (
+                    expected_domain
+                    if caddy_https_port == DEFAULT_CADDY_HTTPS_PORT
+                    else f"{expected_domain}:{caddy_https_port}"
+                )
+                expected_site = (
+                    f"https://{expected_authority}"
+                    if caddy_http_port != DEFAULT_CADDY_HTTP_PORT
+                    or caddy_https_port != DEFAULT_CADDY_HTTPS_PORT
+                    else expected_domain
+                )
+                if f"{expected_site} {{" not in content:
+                    problems.append("Caddyfile does not match SHELBOX_CADDY_DOMAIN/ports")
+            tls_mode = env_get(project, "SHELBOX_CADDY_TLS_MODE") or "letsencrypt"
+            if tls_mode not in ("letsencrypt", "provided", "internal"):
+                problems.append(f"invalid Caddy TLS mode {tls_mode!r}")
+            if tls_mode == "provided":
+                for name in ("cert.pem", "key.pem"):
+                    if not (caddy_dir / "tls" / name).is_file():
+                        problems.append(f"{CADDY_DIR}/tls/{name} is missing")
+                if "tls /etc/caddy/tls/cert.pem /etc/caddy/tls/key.pem" not in content:
+                    problems.append("Caddyfile does not use the provided certificate files")
+            elif tls_mode == "internal" and "tls internal" not in content:
+                problems.append("Caddyfile does not enable the internal CA")
+            if caddy_http_port != DEFAULT_CADDY_HTTP_PORT:
+                if f"http_port {caddy_http_port}" not in content:
+                    problems.append(
+                        f"Caddyfile does not configure http_port {caddy_http_port}"
+                    )
+            if caddy_https_port != DEFAULT_CADDY_HTTPS_PORT:
+                if f"https_port {caddy_https_port}" not in content:
+                    problems.append(
+                        f"Caddyfile does not configure https_port {caddy_https_port}"
+                    )
+            if expected_domain:
+                authority = (
+                    expected_domain
+                    if caddy_https_port == DEFAULT_CADDY_HTTPS_PORT
+                    else f"{expected_domain}:{caddy_https_port}"
+                )
+                expected_public = f"https://{authority}"
+                if public_url != expected_public:
+                    problems.append(
+                        f"SHELBOX_PUBLIC_URL must be {expected_public!r} for domain {expected_domain!r}"
+                    )
+        details = service_container_details(project, "caddy")
+        if not details["running"]:
+            problems.append(f"caddy container is not running (state {details['status']})")
+        elif details.get("id"):
+            try:
+                lines = _docker_port_lines(project, str(details["id"]))
+            except ShelfBoxError as exc:
+                problems.append(str(exc))
+            else:
+                expected_ports = {caddy_http_port, caddy_https_port}
+                problems.extend(
+                    docker_port_mapping_problems(
+                        "caddy",
+                        "caddy",
+                        lines,
+                        mode="caddy",
+                        allowed_public_ports=expected_ports,
+                    )
+                )
+                public_ports = _caddy_expected_ports(lines)
+                if public_ports != expected_ports:
+                    problems.append(
+                        f"caddy is publishing ports {sorted(public_ports)}; expected {sorted(expected_ports)}"
+                    )
+    else:
+        if override_path.is_file():
+            text = override_path.read_text(encoding="utf-8")
+            if "NET_ADMIN" not in text:
+                problems.append("compose.tailscale.yaml is missing NET_ADMIN")
+            if "DAC_READ_SEARCH" not in text:
+                problems.append("compose.tailscale.yaml is missing DAC_READ_SEARCH")
+            if "/dev/net/tun" not in text:
+                problems.append("compose.tailscale.yaml is missing /dev/net/tun")
+            if "TS_USERSPACE" not in text or "false" not in text:
+                problems.append("compose.tailscale.yaml does not force TUN mode")
+            lowered = text.lower()
+            if "allowfunnel" in lowered or "funnel:" in lowered:
+                problems.append("compose.tailscale.yaml references Funnel")
+        serve_path = project.root / TAILSCALE_DIR / "serve.json"
+        if not serve_path.is_file():
+            problems.append(f"{TAILSCALE_DIR}/serve.json is missing")
+        else:
+            try:
+                serve = json.loads(serve_path.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                problems.append(f"invalid Tailscale serve config: {exc}")
+                serve = None
+            if isinstance(serve, dict):
+                if _contains_funnel_key(serve):
+                    problems.append("Tailscale serve config contains Funnel settings")
+                tcp = serve.get("TCP")
+                web = serve.get("Web")
+                if not isinstance(tcp, dict) or not isinstance(tcp.get("443"), dict) or tcp["443"].get("HTTPS") is not True:
+                    problems.append("Tailscale serve config does not enable HTTPS on 443")
+                if not isinstance(web, dict) or not web:
+                    problems.append("Tailscale serve config has no web handler")
+                else:
+                    handler_root = next(iter(web.values()))
+                    if not isinstance(handler_root, dict):
+                        problems.append("Tailscale serve web handler is malformed")
+                    else:
+                        handlers = handler_root.get("Handlers")
+                        proxy = (
+                            handlers.get("/", {}).get("Proxy")
+                            if isinstance(handlers, dict) and isinstance(handlers.get("/"), dict)
+                            else None
+                        )
+                        if proxy != TAILSCALE_EDGE_UPSTREAM:
+                            problems.append(
+                                f"Tailscale serve handler must proxy via the edge-only alias {TAILSCALE_EDGE_UPSTREAM}"
+                            )
+        expected_hostname = env_get(project, "SHELBOX_TAILSCALE_HOSTNAME")
+        if not expected_hostname:
+            problems.append("SHELBOX_TAILSCALE_HOSTNAME is missing")
+        else:
+            try:
+                validate_tailscale_hostname(expected_hostname)
+                if public_url:
+                    validate_public_url_for_hostname(public_url, expected_hostname)
+            except ShelfBoxError as exc:
+                problems.append(str(exc))
+        details = service_container_details(project, "tailscale")
+        if not details["running"]:
+            problems.append(f"tailscale container is not running (state {details['status']})")
+        elif details.get("id"):
+            try:
+                lines = _docker_port_lines(project, str(details["id"]))
+            except ShelfBoxError as exc:
+                problems.append(str(exc))
+            else:
+                if lines:
+                    problems.append(
+                        "tailscale container publishes host ports: " + ", ".join(lines)
+                    )
+                problems.extend(
+                    docker_port_mapping_problems("tailscale", "tailscale", lines, mode=mode)
+                )
+    return problems
+
+
+def remote_access_checks(
+    project: Project, state: dict[str, Any] | None, state_error: str | None
+) -> list[Check]:
+    results: list[Check] = []
+    try:
+        mode = remote_mode(project)
+    except ShelfBoxError as exc:
+        results.append(Check("remote mode", False, str(exc)))
+        mode = "local"
+    try:
+        expected = expected_provider(project)
+    except ShelfBoxError as exc:
+        results.append(Check("auth provider", False, str(exc)))
+        expected = "basic"
+
+    if state is None:
+        detail = state_error or "cannot read Hermes configuration from the data volume"
+        results.append(Check("auth provider", False, detail))
+        results.append(Check("webapp public URL", False, detail))
+        results.append(Check("trusted proxies", False, detail))
+        results.append(Check("Hermes state permissions", False, detail))
+    else:
+        problem = provider_config_problem(state, expected)
+        if problem:
+            results.append(Check("auth provider", False, problem))
+        else:
+            results.append(
+                Check("auth provider", True, _configured_provider_detail(state, expected))
+            )
+
+        webapp = state.get("webapp") if isinstance(state.get("webapp"), dict) else {}
+        public_url_raw = webapp.get("public_url")
+        public_url = public_url_raw.strip() if isinstance(public_url_raw, str) else ""
+        public_problems: list[str] = []
+        if webapp.get("enabled") is not True:
+            public_problems.append("webapp.enabled is not true")
+        if str(webapp.get("host") or "") != "0.0.0.0":
+            public_problems.append(f"webapp.host is {webapp.get('host')!r}; expected '0.0.0.0'")
+        try:
+            configured_port = int(webapp.get("port"))
+        except (TypeError, ValueError):
+            configured_port = None
+        if configured_port != 9120:
+            public_problems.append(f"webapp.port is {webapp.get('port')!r}; expected 9120")
+        expected_public_url = (env_get(project, "SHELBOX_PUBLIC_URL") or "").strip()
+        if mode in ("caddy", "tailscale"):
+            if expected != "basic" and not expected_public_url:
+                public_problems.append("SHELBOX_PUBLIC_URL is missing")
+            if expected_public_url:
+                try:
+                    validate_public_url(expected_public_url, require_https=True)
+                except ShelfBoxError as exc:
+                    public_problems.append(str(exc))
+                if public_url != expected_public_url:
+                    public_problems.append(
+                        f"webapp.public_url is {public_url or 'unset'!r}; expected {expected_public_url!r}"
+                    )
+            if expected == "basic":
+                public_problems.append(
+                    "non-loopback webapp.public_url requires a real auth provider (not basic)"
+                )
+            if expected == "nous" and public_url:
+                registration = (
+                    state.get("registration")
+                    if isinstance(state.get("registration"), dict)
+                    else {}
+                )
+                if str(registration.get("callback") or "").rstrip("/") != f"{public_url}/auth/callback":
+                    public_problems.append(
+                        "Nous registration callback does not match webapp.public_url"
+                    )
+            detail = public_url or "unset"
+        elif public_url:
+            try:
+                validated = validate_public_url(
+                    public_url, require_https=False, allow_loopback=True, allow_path=True
+                )
+            except ShelfBoxError as exc:
+                public_problems.append(str(exc))
+            else:
+                host = urllib.parse.urlsplit(validated).hostname or ""
+                if not _is_loopback_hostname(host) and expected == "basic":
+                    public_problems.append(
+                        "non-loopback webapp.public_url is set with basic auth only; "
+                        "use a real provider or clear webapp.public_url"
+                    )
+            detail = public_url
+        else:
+            detail = "unset (local loopback)"
+        if public_problems:
+            results.append(Check("webapp public URL", False, "; ".join(public_problems)))
+        else:
+            results.append(Check("webapp public URL", True, detail))
+
+        trusted_raw = state.get("trusted_proxies")
+        trusted_list = trusted_raw if isinstance(trusted_raw, list) else []
+        proxy_problems: list[str] = []
+        try:
+            normalized = validate_trusted_proxies(trusted_raw)
+        except ShelfBoxError as exc:
+            normalized = []
+            proxy_problems.append(str(exc))
+        if mode in ("caddy", "tailscale"):
+            raw_subnet = (env_get(project, "SHELBOX_EDGE_SUBNET") or "").strip()
+            try:
+                expected_subnet = canonical_edge_subnet(raw_subnet)
+            except ShelfBoxError as exc:
+                proxy_problems.append(str(exc))
+            else:
+                if expected_subnet not in normalized:
+                    proxy_problems.append(
+                        f"dashboard.trusted_proxies does not include bounded edge subnet {expected_subnet}"
+                    )
+        if trusted_raw and not isinstance(trusted_raw, list):
+            proxy_problems.append("dashboard.trusted_proxies is not a list")
+        if proxy_problems:
+            results.append(Check("trusted proxies", False, "; ".join(proxy_problems)))
+        elif normalized:
+            results.append(Check("trusted proxies", True, ", ".join(normalized)))
+        else:
+            results.append(Check("trusted proxies", True, "none (local)"))
+
+        mode_problems = remote_mode_config_problems(project, state, mode)
+        if mode_problems:
+            results.append(Check("remote mode", False, "; ".join(mode_problems)))
+        elif mode == "caddy":
+            results.append(
+                Check(
+                    "remote mode",
+                    True,
+                    f"caddy HTTPS profile active for {env_get(project, 'SHELBOX_CADDY_DOMAIN') or ''}",
+                )
+            )
+        elif mode == "tailscale":
+            results.append(
+                Check(
+                    "remote mode",
+                    True,
+                    "Tailscale Serve tailnet profile active (TUN capabilities enabled)",
+                )
+            )
+        else:
+            results.append(Check("remote mode", True, "local loopback default"))
+
+        permission_problems = remote_file_permission_problems(project)
+        config_mode = state.get("config_mode")
+        env_mode = state.get("env_mode")
+        # Hermes' Docker bootstrap intentionally applies 0640 to config.yaml
+        # inside the volume. Accept 0600 or 0640 there, but no broader access.
+        for label, mode_value in (
+            ("Hermes config.yaml", config_mode),
+            ("Hermes .env", env_mode),
+        ):
+            if isinstance(mode_value, int) and (
+                mode_value & ~0o640 or not (mode_value & 0o200)
+            ):
+                permission_problems.append(
+                    f"{label} mode {_mode_string(mode_value)}; expected 0600 or Hermes-container 0640"
+                )
+        if permission_problems:
+            results.append(Check("Hermes state permissions", False, "; ".join(permission_problems)))
+        else:
+            results.append(
+                Check(
+                    "Hermes state permissions",
+                    True,
+                    "private owner-only config/state files",
+                )
+            )
+
+    try:
+        listener_problems = public_listener_problems(project, mode)
+    except ShelfBoxError as exc:
+        listener_problems = [str(exc)]
+    if listener_problems:
+        results.append(Check("public listeners", False, "; ".join(listener_problems)))
+    else:
+        results.append(
+            Check(
+                "public listeners",
+                True,
+                "no public 9120/8642 mappings or host listeners",
+            )
+        )
+    return results
 
 
 def hardening_problems(project: Project) -> list[str]:
@@ -1406,6 +4429,55 @@ def hardening_problems(project: Project) -> list[str]:
         problems.append("missing " + ", ".join(missing))
     if forbidden:
         problems.append("forbidden " + ", ".join(sorted(set(forbidden))))
+    try:
+        mode = remote_mode(project)
+    except ShelfBoxError:
+        mode = "local"
+    if mode in ("caddy", "tailscale"):
+        override = project.root / (
+            "compose.caddy.yaml" if mode == "caddy" else "compose.tailscale.yaml"
+        )
+        if not override.is_file():
+            problems.append(f"missing {override.name}")
+        else:
+            text = override.read_text(encoding="utf-8")
+            override_missing = [
+                label
+                for label, needle in (
+                    ("no-new-privileges", "no-new-privileges:true"),
+                    ("capability drop", "cap_drop:"),
+                )
+                if needle not in text
+            ]
+            if mode == "caddy" and "NET_BIND_SERVICE" not in text:
+                override_missing.append("NET_BIND_SERVICE")
+            if mode == "tailscale":
+                if "NET_ADMIN" not in text:
+                    override_missing.append("NET_ADMIN")
+                if "/dev/net/tun" not in text:
+                    override_missing.append("/dev/net/tun")
+            override_forbidden = [
+                label
+                for needle, label in (
+                    ("privileged: true", "privileged"),
+                    ("privileged:true", "privileged"),
+                    ("network_mode: host", "host network mode"),
+                    ("docker.sock", "Docker socket mount"),
+                )
+                if needle in text
+            ]
+            lowered = text.lower()
+            if mode == "tailscale" and ("allowfunnel" in lowered or "funnel:" in lowered):
+                override_forbidden.append("Funnel")
+            if override_missing:
+                problems.append(
+                    f"{override.name} missing " + ", ".join(override_missing)
+                )
+            if override_forbidden:
+                problems.append(
+                    f"{override.name} forbidden "
+                    + ", ".join(sorted(set(override_forbidden)))
+                )
     return problems
 
 
@@ -1480,6 +4552,17 @@ def doctor(project: Project, *, quiet: bool = False) -> list[Check]:
             results.append(Check("docker compose", False, "Compose v2 is not available"))
         else:
             results.append(Check("docker compose", True, _decode(compose_version.stdout).strip()))
+
+    state: dict[str, Any] | None = None
+    state_error: str | None = None
+    if shutil.which("docker"):
+        try:
+            state = hermes_config_state(project)
+        except ShelfBoxError as exc:
+            state_error = str(exc)
+    else:
+        state_error = "docker is not installed"
+    results.extend(remote_access_checks(project, state, state_error))
 
     details = container_details(project)
     results.append(
@@ -1668,6 +4751,46 @@ def status(project: Project) -> int:
     except ShelfBoxError as exc:
         print(f"  webapp      : invalid port ({exc})")
     try:
+        provider = expected_provider(project)
+    except ShelfBoxError as exc:
+        provider = f"invalid ({exc})"
+    print(f"  provider    : {provider}")
+    print(f"  auth gate   : required ({provider})")
+    try:
+        mode = remote_mode(project)
+    except ShelfBoxError as exc:
+        mode = f"invalid ({exc})"
+    print(f"  remote mode : {mode}")
+    state: dict[str, Any] | None = None
+    if shutil.which("docker"):
+        try:
+            state = hermes_config_state(project)
+        except ShelfBoxError:
+            state = None
+    public_url = env_get(project, "SHELBOX_PUBLIC_URL") or ""
+    if not public_url and isinstance(state, dict):
+        webapp = state.get("webapp") if isinstance(state.get("webapp"), dict) else {}
+        if isinstance(webapp.get("public_url"), str):
+            public_url = webapp["public_url"]
+    print(f"  public URL  : {public_url or 'none (local loopback)'}")
+    trusted = state.get("trusted_proxies") if isinstance(state, dict) else None
+    if isinstance(trusted, list) and trusted:
+        print(f"  trusted     : {', '.join(str(item) for item in trusted)}")
+    else:
+        print("  trusted     : none")
+    if mode in ("caddy", "tailscale"):
+        subnet = env_get(project, "SHELBOX_EDGE_SUBNET") or "unset"
+        print(f"  edge subnet : {subnet} (edge alias hermes-edge)")
+    if mode == "caddy":
+        domain = env_get(project, "SHELBOX_CADDY_DOMAIN") or "unset"
+        print(f"  caddy domain: {domain}")
+        caddy_details = service_container_details(project, "caddy")
+        print(f"  caddy       : {caddy_details['status']}")
+    elif mode == "tailscale":
+        hostname = env_get(project, "SHELBOX_TAILSCALE_HOSTNAME") or "unset"
+        tailscale_details = service_container_details(project, "tailscale")
+        print(f"  tailscale   : {hostname} ({tailscale_details['status']})")
+    try:
         print(f"  volume      : {project_volume_name(project)}")
     except ShelfBoxError as exc:
         print(f"  volume      : unknown ({exc})")
@@ -1806,6 +4929,144 @@ def cmd_update(project: Project, args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_provider_show(project: Project, args: argparse.Namespace) -> int:
+    del args
+    print(format_provider_show(provider_show(project)))
+    return 0
+
+
+def cmd_provider_set(project: Project, args: argparse.Namespace) -> int:
+    provider = args.provider_name
+    client_secret = None
+    if provider == "self-hosted":
+        if getattr(args, "client_secret_stdin", False):
+            if sys.stdin.isatty():
+                client_secret = getpass.getpass("OIDC client secret: ")
+            else:
+                line = sys.stdin.readline()
+                if not line:
+                    raise ShelfBoxError(
+                        "--client-secret-stdin requires the secret on standard input"
+                    )
+                client_secret = line.rstrip("\r\n")
+            validate_oidc_secret(client_secret)
+    state = set_provider(
+        project,
+        provider,
+        public_url=getattr(args, "public_url", None),
+        portal_url=getattr(args, "portal_url", None),
+        name=getattr(args, "name", None),
+        issuer=getattr(args, "issuer", None),
+        client_id=getattr(args, "client_id", None),
+        scopes=getattr(args, "scopes", None),
+        leeway=getattr(args, "id_token_leeway", None),
+        client_secret=client_secret,
+        clear_client_secret=bool(getattr(args, "public_client", False)),
+    )
+    print(f"Provider set to {provider}.")
+    print(
+        format_provider_show(
+            {
+                "expected": provider,
+                "state": state,
+                "problem": provider_config_problem(state, provider),
+            }
+        )
+    )
+    return 0
+
+
+def cmd_remote_local(project: Project, args: argparse.Namespace) -> int:
+    del args
+    result = apply_remote_local(project)
+    print("Remote access disabled; Shelfbox is local only.")
+    print("  webapp      : http://127.0.0.1:%s" % webapp_port(project))
+    for warning in result.get("warnings") or []:
+        print(f"  warning    : {warning}")
+    return 0
+
+
+def cmd_remote_caddy(project: Project, args: argparse.Namespace) -> int:
+    result = apply_remote_caddy(
+        project,
+        domain=args.domain,
+        tls_mode=args.tls,
+        email=args.email or "",
+        acme_ca=args.acme_ca or "",
+        cert_file=args.cert_file,
+        key_file=args.key_file,
+        subnet=args.subnet,
+        http_port=args.http_port,
+        https_port=args.https_port,
+    )
+    print(f"Caddy HTTPS profile enabled for {result['domain']}")
+    print(f"  public URL : {result['public_url']}")
+    print(
+        f"  edge subnet: {result['subnet']} (edge alias hermes-edge)"
+    )
+    print(f"  host ports : {result['http_port']}/tcp, {result['https_port']}/tcp")
+    print(f"  Caddyfile  : {result['caddyfile']}")
+    for warning in result.get("warnings") or []:
+        print(f"  warning    : {warning}")
+    return 0
+
+
+def cmd_remote_tailscale(project: Project, args: argparse.Namespace) -> int:
+    if args.auth_key_stdin:
+        if sys.stdin.isatty():
+            auth_key = getpass.getpass("Tailscale auth key: ")
+        else:
+            line = sys.stdin.readline()
+            if not line:
+                raise ShelfBoxError(
+                    "--auth-key-stdin requires the auth key on standard input"
+                )
+            auth_key = line.rstrip("\r\n")
+    else:
+        if not sys.stdin.isatty():
+            raise ShelfBoxError(
+                "--auth-key-stdin is required when standard input is not a terminal"
+            )
+        auth_key = getpass.getpass("Tailscale auth key: ")
+    result = apply_remote_tailscale(
+        project,
+        hostname=args.hostname,
+        auth_key=auth_key,
+        public_url=args.public_url,
+        subnet=args.subnet,
+    )
+    print(f"Tailscale Serve tailnet profile enabled for {result['hostname']}")
+    print(f"  public URL : {result['public_url']}")
+    print(f"  edge subnet: {result['subnet']} (edge alias hermes-edge)")
+    print(f"  Serve config: {result['serve_config']}")
+    for warning in result.get("warnings") or []:
+        print(f"  warning    : {warning}")
+    return 0
+
+
+def cmd_remote_show(project: Project, args: argparse.Namespace) -> int:
+    del args
+    try:
+        mode = remote_mode(project)
+    except ShelfBoxError as exc:
+        mode = f"invalid ({exc})"
+    print(f"Remote mode : {mode}")
+    print(f"Public URL  : {env_get(project, 'SHELBOX_PUBLIC_URL') or 'none'}")
+    print(f"Edge subnet : {env_get(project, 'SHELBOX_EDGE_SUBNET') or 'unset'}")
+    print("Edge alias  : hermes-edge")
+    if env_get(project, "SHELBOX_CADDY_DOMAIN"):
+        print(f"Caddy domain: {env_get(project, 'SHELBOX_CADDY_DOMAIN')}")
+        print(f"Caddy TLS   : {env_get(project, 'SHELBOX_CADDY_TLS_MODE') or 'letsencrypt'}")
+        print(
+            "Caddy ports : "
+            f"{env_get(project, 'SHELBOX_CADDY_HTTP_PORT') or DEFAULT_CADDY_HTTP_PORT}/tcp, "
+            f"{env_get(project, 'SHELBOX_CADDY_HTTPS_PORT') or DEFAULT_CADDY_HTTPS_PORT}/tcp"
+        )
+    if env_get(project, "SHELBOX_TAILSCALE_HOSTNAME"):
+        print(f"Tailscale host: {env_get(project, 'SHELBOX_TAILSCALE_HOSTNAME')}")
+    return 0
+
+
 def cmd_uninstall(project: Project, args: argparse.Namespace) -> int:
     if args.purge and not args.yes:
         if not sys.stdin.isatty():
@@ -1814,6 +5075,14 @@ def cmd_uninstall(project: Project, args: argparse.Namespace) -> int:
         answer = input("Type PURGE to confirm: ").strip()
         if answer != "PURGE":
             raise ShelfBoxError("purge cancelled")
+    aux_volume = None
+    if args.purge and (
+        env_get(project, "SHELBOX_REMOTE_MODE") == "tailscale"
+        or (project.root / TAILSCALE_DIR).exists()
+    ):
+        aux_volume = compose_volume_name(project, "tailscale-state") or (
+            f"{project_compose_name(project)}_tailscale-state"
+        )
     if project.compose_file.is_file():
         proc = compose(project, "down", "--remove-orphans", timeout=300)
         if proc.returncode != 0:
@@ -1836,6 +5105,24 @@ def cmd_uninstall(project: Project, args: argparse.Namespace) -> int:
                 f"cannot remove volume {volume}: {_tail(proc.stderr or proc.stdout)}"
             )
         removed.append(f"volume {volume}")
+        if aux_volume or (project.root / TAILSCALE_DIR).exists():
+            try:
+                remove_aux_volume(project, "tailscale-state", aux_volume)
+            except ShelfBoxError as exc:
+                raise ShelfBoxError(
+                    f"volume {volume} was removed, but cannot remove Tailscale state: {exc}"
+                ) from exc
+            removed.append("volume tailscale-state (if present)")
+        generated = project.root / ".shelbox"
+        if generated.exists():
+            try:
+                shutil.rmtree(generated)
+            except OSError as exc:
+                raise ShelfBoxError(
+                    f"volume {volume} was removed, but cannot remove generated files "
+                    f"{generated}: {exc}"
+                ) from exc
+            removed.append(str(generated))
         if project.backups_dir.exists():
             try:
                 shutil.rmtree(project.backups_dir)
@@ -1856,7 +5143,7 @@ def cmd_uninstall(project: Project, args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="shelfbox",
-        description="Operate the local ShelfBox Hermes deployment.",
+        description="Operate the ShelfBox Hermes deployment.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -1878,6 +5165,126 @@ def build_parser() -> argparse.ArgumentParser:
     stop_parser.set_defaults(func=cmd_stop)
     restart_parser = sub.add_parser("restart", help="restart the service")
     restart_parser.set_defaults(func=cmd_restart)
+
+    provider_parser = sub.add_parser("provider", help="select the Webapp authentication provider")
+    provider_sub = provider_parser.add_subparsers(dest="provider_command", required=True)
+    provider_show_parser = provider_sub.add_parser("show", help="show provider configuration")
+    provider_show_parser.set_defaults(func=cmd_provider_show)
+    provider_status_parser = provider_sub.add_parser("status", help="show provider configuration")
+    provider_status_parser.set_defaults(func=cmd_provider_show)
+    provider_set_parser = provider_sub.add_parser("set", help="configure a provider")
+    provider_set_sub = provider_set_parser.add_subparsers(
+        dest="provider_name", required=True
+    )
+    provider_basic = provider_set_sub.add_parser(
+        "basic", help="local-only username/password provider"
+    )
+    provider_basic.set_defaults(func=cmd_provider_set)
+    provider_nous = provider_set_sub.add_parser(
+        "nous", help="Nous Portal OAuth provider (requires Portal registration)"
+    )
+    provider_nous.add_argument(
+        "--public-url", required=True, help="public HTTPS URL reachable by browsers"
+    )
+    provider_nous.add_argument("--portal-url", help="override Nous Portal base URL")
+    provider_nous.add_argument("--name", help="Portal client label")
+    provider_nous.set_defaults(func=cmd_provider_set)
+    provider_oidc = provider_set_sub.add_parser(
+        "self-hosted", help="self-hosted OIDC provider"
+    )
+    provider_oidc.add_argument("--issuer", required=True, help="OIDC issuer URL")
+    provider_oidc.add_argument("--client-id", required=True, help="OIDC client ID")
+    provider_oidc.add_argument(
+        "--scopes",
+        default="openid profile email",
+        help="space-separated OIDC scopes (must include openid)",
+    )
+    provider_oidc.add_argument(
+        "--id-token-leeway",
+        type=float,
+        default=None,
+        help="ID token clock-skew leeway in seconds (0-300)",
+    )
+    provider_oidc.add_argument(
+        "--client-secret-stdin",
+        action="store_true",
+        help="read confidential client secret from the first line of stdin",
+    )
+    provider_oidc.add_argument(
+        "--public-client",
+        action="store_true",
+        help="clear any stored client secret and use a public PKCE client",
+    )
+    provider_oidc.set_defaults(func=cmd_provider_set)
+
+    remote_parser = sub.add_parser("remote", help="enable opt-in remote access profiles")
+    remote_sub = remote_parser.add_subparsers(dest="remote_command", required=True)
+    remote_show_parser = remote_sub.add_parser("show", help="show remote access settings")
+    remote_show_parser.set_defaults(func=cmd_remote_show)
+    remote_status_parser = remote_sub.add_parser("status", help="show remote access settings")
+    remote_status_parser.set_defaults(func=cmd_remote_show)
+    remote_local_parser = remote_sub.add_parser(
+        "local", help="disable remote access and restore local loopback defaults"
+    )
+    remote_local_parser.set_defaults(func=cmd_remote_local)
+    remote_caddy_parser = remote_sub.add_parser(
+        "caddy", help="enable Caddy HTTPS reverse proxy on ports 80 and 443"
+    )
+    remote_caddy_parser.add_argument("--domain", required=True, help="public DNS domain")
+    remote_caddy_parser.add_argument(
+        "--tls",
+        "--tls-mode",
+        dest="tls",
+        choices=("letsencrypt", "provided", "internal"),
+        default="letsencrypt",
+        help="TLS mode (default: letsencrypt)",
+    )
+    remote_caddy_parser.add_argument("--email", "--acme-email", dest="email", help="ACME account email")
+    remote_caddy_parser.add_argument(
+        "--acme-ca", "--ca", dest="acme_ca", help="override ACME directory URL (Let's Encrypt mode)"
+    )
+    remote_caddy_parser.add_argument(
+        "--cert-file", "--cert", dest="cert_file", help="PEM certificate for --tls provided"
+    )
+    remote_caddy_parser.add_argument(
+        "--key-file", "--key", dest="key_file", help="PEM private key for --tls provided"
+    )
+    remote_caddy_parser.add_argument(
+        "--subnet", help="internal edge subnet (auto-selects a free private CIDR by default)"
+    )
+    remote_caddy_parser.add_argument(
+        "--http-port",
+        type=int,
+        default=None,
+        help=f"host HTTP port (default: {DEFAULT_CADDY_HTTP_PORT})",
+    )
+    remote_caddy_parser.add_argument(
+        "--https-port",
+        type=int,
+        default=None,
+        help=f"host HTTPS port (default: {DEFAULT_CADDY_HTTPS_PORT})",
+    )
+    remote_caddy_parser.set_defaults(func=cmd_remote_caddy)
+    remote_tailscale_parser = remote_sub.add_parser(
+        "tailscale", help="enable Tailscale Serve on the private tailnet (no Funnel)"
+    )
+    remote_tailscale_parser.add_argument(
+        "--hostname", required=True, help="Tailscale node hostname (single DNS label)"
+    )
+    remote_tailscale_parser.add_argument(
+        "--public-url",
+        required=True,
+        help="public HTTPS URL from Tailscale Serve (https://<hostname>.<tailnet>.ts.net)",
+    )
+    remote_tailscale_parser.add_argument(
+        "--auth-key-stdin",
+        action="store_true",
+        help="read the Tailscale auth key from the first line of stdin",
+    )
+    remote_tailscale_parser.add_argument(
+        "--subnet", help="internal edge subnet (auto-selects a free private CIDR by default)"
+    )
+    remote_tailscale_parser.set_defaults(func=cmd_remote_tailscale)
 
     backup_parser = sub.add_parser("backup", help="archive the stopped data volume")
     backup_parser.add_argument("--note", help="note in backup manifest")

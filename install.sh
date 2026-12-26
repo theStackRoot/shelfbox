@@ -178,6 +178,17 @@ preflight() {
   command -v curl >/dev/null 2>&1 || die "curl not found. Install curl."
   [ -f "$COMPOSE_FILE" ] || die "Missing compose.yaml next to install.sh."
   [ -f "$ENV_EXAMPLE" ] || die "Missing .env.example next to install.sh."
+  if [ -f "$ENV_FILE" ]; then
+    local compose_files file
+    compose_files=$(env_value "$ENV_FILE" COMPOSE_FILE || true)
+    if [ -n "$compose_files" ]; then
+      IFS=':' read -r -a compose_files_list <<<"$compose_files"
+      for file in "${compose_files_list[@]}"; do
+        [ -n "$file" ] || continue
+        [ -f "$file" ] || [ -f "$SCRIPT_DIR/$file" ] || die "Missing compose file '$file' referenced by COMPOSE_FILE in .env."
+      done
+    fi
+  fi
   docker info >/dev/null 2>&1 || die "Cannot connect to Docker daemon. Start Docker and ensure this user can run 'docker' (add the user to the docker group, then sign in again)."
   docker compose version >/dev/null 2>&1 || die "Docker Compose plugin not found. Install the Docker Compose v2+ plugin for 'docker compose'."
 }
@@ -193,11 +204,12 @@ inspect_state() {
   local run_log="$TEMP_DIR/inspect.log"
   local state_line field
 
-  if ! docker compose run --rm --no-deps -T hermes sh -c '
+  if ! docker compose -f "$COMPOSE_FILE" run --rm --no-deps -T hermes sh -c '
       set -u
       mkdir -p /opt/data/logs
       chown hermes:hermes /opt/data/logs
       chmod 700 /opt/data/logs
+      chmod 600 /opt/data/config.yaml /opt/data/.env 2>/dev/null || true
       get_raw() { hermes config get "$1" --raw 2>/dev/null | tail -n 1 || true; }
       get_json() { hermes config get "$1" --json 2>/dev/null | tail -n 1 || true; }
       enabled=$(get_json webapp.enabled)
@@ -328,7 +340,7 @@ obtain_password() {
 run_bootstrap_with_credentials() {
   local preserve_secret=$1
   info "Saving Webapp authentication configuration in the Hermes data volume."
-  if ! printf '%s\n' "$PASSWORD" | docker compose run --rm --no-deps -T hermes sh -c '
+  if ! printf '%s\n' "$PASSWORD" | docker compose -f "$COMPOSE_FILE" run --rm --no-deps -T hermes sh -c '
       set -eu
       hermes config set webapp.enabled true >/dev/null
       hermes config set webapp.host 0.0.0.0 >/dev/null
@@ -337,6 +349,7 @@ run_bootstrap_with_credentials() {
         hermes config unset dashboard.basic_auth.secret >/dev/null 2>&1 || true
       fi
       hermes webapp password --username="$1" --password-stdin
+      chmod 600 /opt/data/config.yaml /opt/data/.env 2>/dev/null || true
     ' shelfbox "$USERNAME" "$preserve_secret"; then
     die "Failed to store Webapp credentials in the Hermes data volume."
   fi
@@ -345,11 +358,12 @@ run_bootstrap_with_credentials() {
 
 run_bootstrap_config_only() {
   info "Updating Webapp configuration in the Hermes data volume."
-  if ! docker compose run --rm --no-deps -T hermes sh -c '
+  if ! docker compose -f "$COMPOSE_FILE" run --rm --no-deps -T hermes sh -c '
       set -eu
       hermes config set webapp.enabled true >/dev/null
       hermes config set webapp.host 0.0.0.0 >/dev/null
       hermes config set webapp.port 9120 >/dev/null
+      chmod 600 /opt/data/config.yaml /opt/data/.env 2>/dev/null || true
     ' </dev/null; then
     die "Failed to update Webapp configuration in the Hermes data volume."
   fi
@@ -417,7 +431,7 @@ verify_login() {
 
 verify_deployment() {
   local base="http://127.0.0.1:${PORT}"
-  local output code payload
+  local output code payload expected_provider basic_active
 
   output="$TEMP_DIR/health.json"
   code=$(fetch_code "$base/api/health" "$output")
@@ -428,19 +442,29 @@ verify_deployment() {
   code=$(fetch_code "$base/api/status" "$output")
   [ "$code" = "200" ] || die "Status check failed at $base/api/status (HTTP ${code:-000})."
   grep -Eq '"auth_required"[[:space:]]*:[[:space:]]*true' "$output" || die "Webapp auth gate is not active."
-  grep -Eq '"auth_providers"[[:space:]]*:[[:space:]]*\[[^]]*"basic"' "$output" || die "Webapp basic-auth provider is not registered."
+  grep -Eq '"auth_providers"[[:space:]]*:[[:space:]]*\[[^]]*"' "$output" || die "Webapp has no auth provider registered."
+
+  expected_provider=$(env_value "$ENV_FILE" SHELBOX_PROVIDER || true)
+  expected_provider=${expected_provider:-basic}
+  grep -Eq "\"auth_providers\"[[:space:]]*:[[:space:]]*\\[[^]]*\"${expected_provider}\"" "$output" || die "Webapp provider '${expected_provider}' is not registered."
 
   output="$TEMP_DIR/unauth.json"
   code=$(fetch_code "$base/api/auth/me" "$output")
   [ "$code" = "401" ] || die "Expected unauthenticated /api/auth/me to return 401, got HTTP ${code:-000}."
 
-  payload=$(printf '{"provider":"basic","username":"%s","password":"wrong-password-for-check"}' \
-    "$(json_escape "$USERNAME")")
-  output="$TEMP_DIR/bad-login.json"
-  code=$(printf '%s' "$payload" | fetch_code "$base/auth/password-login" "$output" \
-    -H 'Content-Type: application/json' --data-binary @-)
-  unset payload
-  [ "$code" = "401" ] || die "Expected wrong Webapp password to return 401, got HTTP ${code:-000}."
+  basic_active=0
+  if grep -Eq '"auth_providers"[[:space:]]*:[[:space:]]*\[[^]]*"basic"' "$TEMP_DIR/status.json"; then
+    basic_active=1
+  fi
+  if [ "$basic_active" -eq 1 ]; then
+    payload=$(printf '{"provider":"basic","username":"%s","password":"wrong-password-for-check"}' \
+      "$(json_escape "$USERNAME")")
+    output="$TEMP_DIR/bad-login.json"
+    code=$(printf '%s' "$payload" | fetch_code "$base/auth/password-login" "$output" \
+      -H 'Content-Type: application/json' --data-binary @-)
+    unset payload
+    [ "$code" = "401" ] || die "Expected wrong Webapp password to return 401, got HTTP ${code:-000}."
+  fi
 
   if [ "$CREDENTIALS_SET" -eq 1 ]; then
     verify_login "$base"
@@ -513,12 +537,12 @@ fi
 
 TEMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/shelfbox.XXXXXX")
 
-IMAGE_OUTPUT=$(docker compose config --images) || die "Could not read Docker Compose configuration."
+IMAGE_OUTPUT=$(docker compose -f "$COMPOSE_FILE" config --images) || die "Could not read Docker Compose configuration."
 IMAGE=$(printf '%s\n' "$IMAGE_OUTPUT" | sed '/^[[:space:]]*$/d' | head -n 1)
 [ -n "$IMAGE" ] || die "Could not determine the Hermes image from compose.yaml."
 
 info "Pulling Hermes image: $IMAGE"
-if ! docker compose pull hermes; then
+if ! docker compose -f "$COMPOSE_FILE" pull hermes; then
   die "Failed to pull $IMAGE. Check network access and HERMES_IMAGE in .env."
 fi
 
