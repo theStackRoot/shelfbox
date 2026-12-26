@@ -86,7 +86,7 @@ not placed in `.env`, container environment variables, command arguments, or log
 | `COMPOSE_FILE` | unset | Written by remote modes as `compose.yaml:compose.<mode>.yaml`. |
 
 The minimal supported values are in `.env.example`. Remote settings such as public URL,
-edge subnet, proxy address, TLS mode, and host UID/GID are written by `./shelfbox` when a
+edge subnet, TLS mode, and host UID/GID are written by `./shelfbox` when a
 provider or remote profile is applied. Never commit `.env`.
 
 ## Providers
@@ -158,12 +158,14 @@ This profile:
   `cap_drop: ALL`, only `NET_BIND_SERVICE`, `no-new-privileges`, a read-only root filesystem,
   disabled admin API, and owner-only generated files under `.shelbox/caddy/`.
 - Creates a bounded internal `edge` network (`172.30.0.0/24` by default; override with
-  `--subnet`, /24–/29 private IPv4) with static proxy/Hermes addresses.
-- Proxies only to the bounded Hermes edge IP (`172.30.0.3:9120` by default) so
-  `X-Forwarded-*` traffic comes from the exact trusted proxy IP on the internal edge network,
-  not from the default network.
-- Writes `webapp.public_url=https://<domain>` and an exact bounded
-  `dashboard.trusted_proxies` entry (`172.30.0.2/32` by default) in Hermes configuration.
+  `--subnet`, /24–/29 private IPv4) with an edge-only `hermes-edge` network alias and no
+  fixed container IP addresses. Use `--subnet <unused-private-cidr>` on a host where the
+  default subnet conflicts with existing Docker/host/VPN networks.
+- Proxies only via the edge-only `hermes-edge:9120` alias, so `X-Forwarded-*` traffic comes
+  from the bounded edge network, not from the default Docker bridge.
+- Writes `webapp.public_url=https://<domain>` and a bounded
+  `dashboard.trusted_proxies` entry for the edge subnet CIDR (`172.30.0.0/24` by default)
+  in Hermes configuration.
 - Preflights domain syntax, host ports 80/443, TLS files, and validates the generated
   Caddyfile with the pinned Caddy image before changing configuration.
 - Keeps the local loopback Webapp port available for local administration/SSH fallback.
@@ -207,7 +209,7 @@ printf '%s\n' "$TS_AUTHKEY" | ./shelfbox remote tailscale \
 Auth keys are validated, never passed in argv or environment values, and written through a
 profile-gated helper service into the Docker `tailscale-state` volume (`/var/lib/tailscale/authkey`,
 mode `0600`). The generated `serve.json` enables HTTPS TCP/443 with a Proxy handler to
-`http://172.30.0.3:9120` (the bounded Hermes edge IP by default), omits `AllowFunnel`, and is owner-only. `TS_HOSTNAME`, `TS_ACCEPT_DNS=false`,
+`http://hermes-edge:9120` (the edge-only bounded alias), omits `AllowFunnel`, and is owner-only. `TS_HOSTNAME`, `TS_ACCEPT_DNS=false`,
 `TS_USERSPACE=false`, and `TS_AUTH_ONCE=true` are set explicitly. If authentication fails,
 Shelfbox rolls back configuration and removes the generated auth-key volume. The public URL
 hostname must start with the Tailscale hostname label.

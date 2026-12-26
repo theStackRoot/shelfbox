@@ -5,7 +5,8 @@ services:
     networks:
       default: {}
       edge:
-        ipv4_address: ${SHELBOX_HERMES_EDGE_IP:-172.30.0.3}
+        aliases:
+          - hermes-edge
 
   tailscale:
     image: ${SHELBOX_TAILSCALE_IMAGE:-tailscale/tailscale:stable@sha256:72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4}
@@ -35,8 +36,7 @@ services:
       - ./.shelbox/tailscale/serve.json:/config/serve.json:ro
     networks:
       default: {}
-      edge:
-        ipv4_address: ${SHELBOX_PROXY_EDGE_IP:-172.30.0.2}
+      edge: {}
     logging:
       driver: json-file
       options:

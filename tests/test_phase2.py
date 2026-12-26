@@ -141,11 +141,8 @@ class ValidatorTests(unittest.TestCase):
                 sb.validate_issuer_url(bad)
 
     def test_edge_subnet_and_trusted_proxies(self):
-        self.assertEqual(
-            sb.proxy_edge_ip("172.30.0.0/24"), ("172.30.0.2", "172.30.0.0/24")
-        )
-        self.assertEqual(sb.proxy_edge_ip("10.20.30.0/29")[0], "10.20.30.2")
-        self.assertEqual(sb.hermes_edge_ip("10.20.30.0/29"), "10.20.30.3")
+        self.assertEqual(sb.canonical_edge_subnet("10.20.30.0/29"), "10.20.30.0/29")
+        self.assertEqual(str(sb.validate_edge_subnet("172.30.0.0/24")), "172.30.0.0/24")
         for bad in (
             "0.0.0.0/0",
             "8.8.8.0/24",
@@ -265,7 +262,7 @@ class RenderAndEnvTests(unittest.TestCase):
         self.assertEqual(payload["TCP"]["443"]["HTTPS"], True)
         web = payload["Web"]["${TS_CERT_DOMAIN}:443"]
         self.assertEqual(
-            web["Handlers"]["/"]["Proxy"], "http://172.30.0.3:9120"
+            web["Handlers"]["/"]["Proxy"], "http://hermes-edge:9120"
         )
         self.assertFalse(sb._contains_funnel_key(payload))
         payload["AllowFunnel"] = {"x:443": True}
@@ -558,21 +555,22 @@ class RemoteCaddyTests(unittest.TestCase):
                     email="admin@example.com",
                 )
             self.assertEqual(result["public_url"], "https://hermes.example.com")
-            self.assertEqual(result["proxy_ip"], "172.30.0.2")
+            self.assertNotIn("proxy_ip", result)
             self.assertEqual(applied[-1]["public_url"], "https://hermes.example.com")
-            self.assertEqual(applied[-1]["trusted_proxies"], ["172.30.0.2/32"])
+            self.assertEqual(applied[-1]["trusted_proxies"], ["172.30.0.0/24"])
             self.assertEqual(sb.env_get(project, "SHELBOX_REMOTE_MODE"), "caddy")
             self.assertEqual(
                 sb.env_get(project, "COMPOSE_FILE"),
                 "compose.yaml:compose.caddy.yaml",
             )
             self.assertEqual(sb.env_get(project, "SHELBOX_EDGE_SUBNET"), "172.30.0.0/24")
-            self.assertEqual(sb.env_get(project, "SHELBOX_PROXY_EDGE_IP"), "172.30.0.2")
+            self.assertIsNone(sb.env_get(project, "SHELBOX_PROXY_EDGE_IP"))
+            self.assertIsNone(sb.env_get(project, "SHELBOX_HERMES_EDGE_IP"))
             self.assertEqual(sb.env_get(project, "SHELBOX_PUBLIC_URL"), "https://hermes.example.com")
             caddy_dir = project.root / ".shelbox" / "caddy"
             caddyfile = caddy_dir / "Caddyfile"
             self.assertTrue(caddyfile.is_file())
-            self.assertIn("reverse_proxy 172.30.0.3:9120", caddyfile.read_text(encoding="utf-8"))
+            self.assertIn("reverse_proxy hermes-edge:9120", caddyfile.read_text(encoding="utf-8"))
             self.assertNotIn("reverse_proxy hermes:9120", caddyfile.read_text(encoding="utf-8"))
             self.assertIn("tls admin@example.com", caddyfile.read_text(encoding="utf-8"))
             self.assertEqual(stat.S_IMODE(caddyfile.stat().st_mode), 0o600)
@@ -760,7 +758,7 @@ class RemoteTailscaleTests(unittest.TestCase):
             self.assertEqual(self._state()["oidc"]["issuer"], state["oidc"]["issuer"])
             self.assertEqual(captured_keys, [key])
             self.assertEqual(applied[-1]["public_url"], "https://hermes.tailnet.ts.net")
-            self.assertEqual(applied[-1]["trusted_proxies"], ["172.30.0.2/32"])
+            self.assertEqual(applied[-1]["trusted_proxies"], ["172.30.0.0/24"])
             self.assertEqual(sb.env_get(project, "SHELBOX_REMOTE_MODE"), "tailscale")
             self.assertEqual(
                 sb.env_get(project, "COMPOSE_FILE"),
@@ -785,7 +783,7 @@ class RemoteTailscaleTests(unittest.TestCase):
             self.assertNotIn(key, json.dumps(applied))
             self.assertEqual(
                 serve["Web"]["${TS_CERT_DOMAIN}:443"]["Handlers"]["/"]["Proxy"],
-                "http://172.30.0.3:9120",
+                "http://hermes-edge:9120",
             )
 
     def test_tailscale_rejects_bad_inputs_before_writes(self):
@@ -939,7 +937,7 @@ class ListenerAndDoctorTests(unittest.TestCase):
                 "SHELBOX_PROVIDER=self-hosted\nSHELBOX_REMOTE_MODE=caddy\n"
                 "COMPOSE_FILE=compose.yaml:compose.caddy.yaml\n"
                 "SHELBOX_PUBLIC_URL=https://hermes.example.com\n"
-                "SHELBOX_PROXY_EDGE_IP=172.30.0.2\n"
+                "SHELBOX_EDGE_SUBNET=172.30.0.0/24\n"
                 "SHELBOX_CADDY_DOMAIN=hermes.example.com\n",
             )
             state = state_basic(
@@ -950,7 +948,7 @@ class ListenerAndDoctorTests(unittest.TestCase):
                     "port": 9120,
                     "public_url": "https://hermes.example.com",
                 },
-                trusted_proxies=["172.30.0.2/32"],
+                trusted_proxies=["172.30.0.0/24"],
                 oidc={
                     "issuer": "https://idp.example.com/realms/hermes",
                     "client_id": "hermes-web",
@@ -1033,8 +1031,6 @@ class ListenerAndDoctorTests(unittest.TestCase):
                 "COMPOSE_FILE=compose.yaml:compose.caddy.yaml\n"
                 "SHELBOX_PUBLIC_URL=https://hermes.example.com\n"
                 "SHELBOX_EDGE_SUBNET=172.30.0.0/24\n"
-                "SHELBOX_PROXY_EDGE_IP=172.30.0.2\n"
-                "SHELBOX_HERMES_EDGE_IP=172.30.0.3\n"
                 "SHELBOX_CADDY_DOMAIN=hermes.example.com\n"
                 "SHELBOX_CADDY_TLS_MODE=internal\n"
                 "SHELBOX_HOST_UID=1000\n"
@@ -1043,7 +1039,7 @@ class ListenerAndDoctorTests(unittest.TestCase):
             caddy_dir = project.root / ".shelbox" / "caddy"
             caddy_dir.mkdir(parents=True)
             (caddy_dir / "Caddyfile").write_text(
-                sb.render_caddyfile("hermes.example.com", "172.30.0.3:9120", tls_mode="internal"),
+                sb.render_caddyfile("hermes.example.com", "hermes-edge:9120", tls_mode="internal"),
                 encoding="utf-8",
             )
             with mock.patch.object(
@@ -1072,8 +1068,6 @@ class ListenerAndDoctorTests(unittest.TestCase):
                 "COMPOSE_FILE=compose.yaml:compose.tailscale.yaml\n"
                 "SHELBOX_PUBLIC_URL=https://hermes.tailnet.ts.net\n"
                 "SHELBOX_EDGE_SUBNET=172.30.0.0/24\n"
-                "SHELBOX_PROXY_EDGE_IP=172.30.0.2\n"
-                "SHELBOX_HERMES_EDGE_IP=172.30.0.3\n"
                 "SHELBOX_TAILSCALE_HOSTNAME=hermes\n",
                 encoding="utf-8",
             )

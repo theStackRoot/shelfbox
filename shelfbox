@@ -70,6 +70,8 @@ PROVIDER_CANONICAL = {
     "nous": "dashboard_auth/nous",
     "self-hosted": "dashboard_auth/self_hosted",
 }
+CADDY_EDGE_UPSTREAM = "hermes-edge:9120"
+TAILSCALE_EDGE_UPSTREAM = "http://hermes-edge:9120"
 REMOTE_ENV_KEYS = (
     "COMPOSE_FILE",
     "SHELBOX_PUBLIC_URL",
@@ -1022,14 +1024,6 @@ def validate_edge_subnet(raw: str) -> ipaddress.IPv4Network:
         raise ShelfBoxError("edge subnet must be a bounded private IPv4 network")
     if not (24 <= network.prefixlen <= 29):
         raise ShelfBoxError("edge subnet must be between /24 and /29")
-    proxy_ip = network.network_address + 2
-    hermes_ip = network.network_address + 3
-    if (
-        proxy_ip not in network
-        or hermes_ip not in network
-        or hermes_ip == network.broadcast_address
-    ):
-        raise ShelfBoxError("edge subnet cannot reserve proxy/Hermes addresses .2/.3")
     return network
 
 
@@ -1351,7 +1345,7 @@ def render_caddyfile(
     return "{\n" + "\n".join(global_lines) + "\n}\n\n" + "\n".join(site_lines) + "\n"
 
 
-def render_tailscale_serve(upstream: str = "http://172.30.0.3:9120") -> str:
+def render_tailscale_serve(upstream: str = TAILSCALE_EDGE_UPSTREAM) -> str:
     parsed = urllib.parse.urlsplit(upstream)
     if parsed.scheme != "http" or not parsed.hostname or parsed.port != 9120:
         raise ShelfBoxError("invalid Tailscale Serve upstream")
@@ -1375,14 +1369,8 @@ def ensure_private_dir(path: Path) -> None:
     os.chmod(path, 0o700)
 
 
-def proxy_edge_ip(subnet: str) -> tuple[str, str]:
-    network = validate_edge_subnet(subnet)
-    return str(network.network_address + 2), str(network)
-
-
-def hermes_edge_ip(subnet: str) -> str:
-    network = validate_edge_subnet(subnet)
-    return str(network.network_address + 3)
+def canonical_edge_subnet(subnet: str) -> str:
+    return str(validate_edge_subnet(subnet))
 
 
 def validate_tls_files(cert_file: Path, key_file: Path) -> tuple[bytes, bytes]:
@@ -3166,7 +3154,7 @@ def prepare_caddy_files(
     acme_ca: str = "",
     cert_file: str | None = None,
     key_file: str | None = None,
-    upstream: str = "172.30.0.3:9120",
+    upstream: str = CADDY_EDGE_UPSTREAM,
     validate: bool = True,
 ) -> Path:
     domain = validate_domain(domain)
@@ -3264,20 +3252,17 @@ def _write_remote_env(
     mode: str,
     public_url: str,
     subnet: str,
-    proxy_ip: str,
     extra_values: dict[str, str],
     extra_remove: tuple[str, ...] = (),
 ) -> None:
-    hermes_ip = hermes_edge_ip(subnet)
     values = {
         "SHELBOX_REMOTE_MODE": mode,
         "SHELBOX_PUBLIC_URL": public_url,
         "SHELBOX_EDGE_SUBNET": subnet,
-        "SHELBOX_PROXY_EDGE_IP": proxy_ip,
-        "SHELBOX_HERMES_EDGE_IP": hermes_ip,
     }
     values.update(extra_values)
     remove = set(extra_remove)
+    remove.update({"SHELBOX_PROXY_EDGE_IP", "SHELBOX_HERMES_EDGE_IP"})
     if mode == "caddy":
         values["COMPOSE_FILE"] = "compose.yaml:compose.caddy.yaml"
         values["SHELBOX_HOST_UID"] = str(os.getuid())
@@ -3321,8 +3306,7 @@ def apply_remote_caddy(
         f"https://{domain}", require_https=True, allow_loopback=False
     )
     raw_subnet = (subnet or env_get(project, "SHELBOX_EDGE_SUBNET") or DEFAULT_EDGE_SUBNET).strip()
-    proxy_ip, canonical_subnet = proxy_edge_ip(raw_subnet)
-    hermes_ip = hermes_edge_ip(canonical_subnet)
+    canonical_subnet = canonical_edge_subnet(raw_subnet)
     _require_real_provider(project, public_url)
     old_mode = remote_mode(project)
     old_caddy_running = _service_running(project, "caddy") if old_mode == "caddy" else False
@@ -3360,14 +3344,14 @@ def apply_remote_caddy(
             acme_ca=acme_ca,
             cert_file=cert_file,
             key_file=key_file,
-            upstream=f"{hermes_ip}:9120",
+            upstream=CADDY_EDGE_UPSTREAM,
             validate=True,
         )
         hermes_apply(
             project,
             {
                 "public_url": public_url,
-                "trusted_proxies": [f"{proxy_ip}/32"],
+                "trusted_proxies": [canonical_subnet],
                 "ensure_webapp": True,
             },
         )
@@ -3376,7 +3360,6 @@ def apply_remote_caddy(
             mode="caddy",
             public_url=public_url,
             subnet=canonical_subnet,
-            proxy_ip=proxy_ip,
             extra_values={
                 "SHELBOX_CADDY_DOMAIN": domain,
                 "SHELBOX_CADDY_TLS_MODE": tls_mode,
@@ -3411,7 +3394,6 @@ def apply_remote_caddy(
             "domain": domain,
             "public_url": public_url,
             "subnet": canonical_subnet,
-            "proxy_ip": proxy_ip,
             "caddyfile": str(caddyfile),
             "warnings": warnings,
         }
@@ -3489,8 +3471,7 @@ def apply_remote_tailscale(
     auth_key = validate_tailscale_auth_key(auth_key)
     public_url = validate_public_url_for_hostname(public_url, hostname)
     raw_subnet = (subnet or env_get(project, "SHELBOX_EDGE_SUBNET") or DEFAULT_EDGE_SUBNET).strip()
-    proxy_ip, canonical_subnet = proxy_edge_ip(raw_subnet)
-    hermes_ip = hermes_edge_ip(canonical_subnet)
+    canonical_subnet = canonical_edge_subnet(raw_subnet)
     check_tailscale_tun()
     _require_real_provider(project, public_url)
 
@@ -3518,7 +3499,7 @@ def apply_remote_tailscale(
         ensure_private_dir(tailscale_dir)
         atomic_write(
             tailscale_dir / "serve.json",
-            render_tailscale_serve(f"http://{hermes_ip}:9120"),
+            render_tailscale_serve(TAILSCALE_EDGE_UPSTREAM),
             mode=0o600,
         )
         _write_remote_env(
@@ -3526,7 +3507,6 @@ def apply_remote_tailscale(
             mode="tailscale",
             public_url=public_url,
             subnet=canonical_subnet,
-            proxy_ip=proxy_ip,
             extra_values={"SHELBOX_TAILSCALE_HOSTNAME": hostname},
         )
         env_written = True
@@ -3536,7 +3516,7 @@ def apply_remote_tailscale(
             project,
             {
                 "public_url": public_url,
-                "trusted_proxies": [f"{proxy_ip}/32"],
+                "trusted_proxies": [canonical_subnet],
                 "ensure_webapp": True,
             },
         )
@@ -3561,7 +3541,6 @@ def apply_remote_tailscale(
             "hostname": hostname,
             "public_url": public_url,
             "subnet": canonical_subnet,
-            "proxy_ip": proxy_ip,
             "serve_config": str(tailscale_dir / "serve.json"),
             "warnings": warnings,
         }
@@ -3783,22 +3762,11 @@ def remote_mode_config_problems(project: Project, state: dict[str, Any], mode: s
         return problems
 
     raw_subnet = (env_get(project, "SHELBOX_EDGE_SUBNET") or "").strip()
-    expected_hermes = ""
+    expected_subnet = ""
     try:
-        network = validate_edge_subnet(raw_subnet)
+        expected_subnet = canonical_edge_subnet(raw_subnet)
     except ShelfBoxError as exc:
         problems.append(str(exc))
-    else:
-        expected_proxy = str(network.network_address + 2)
-        expected_hermes = str(network.network_address + 3)
-        if (env_get(project, "SHELBOX_PROXY_EDGE_IP") or "").strip() != expected_proxy:
-            problems.append(
-                f"SHELBOX_PROXY_EDGE_IP must be {expected_proxy} for {network}"
-            )
-        if (env_get(project, "SHELBOX_HERMES_EDGE_IP") or "").strip() != expected_hermes:
-            problems.append(
-                f"SHELBOX_HERMES_EDGE_IP must be {expected_hermes} for {network}"
-            )
     public_url = (env_get(project, "SHELBOX_PUBLIC_URL") or "").strip()
     if not public_url:
         problems.append("SHELBOX_PUBLIC_URL is missing")
@@ -3808,6 +3776,10 @@ def remote_mode_config_problems(project: Project, state: dict[str, Any], mode: s
         problems.append(f"{override_name} is missing")
     else:
         text = override_path.read_text(encoding="utf-8")
+        if "hermes-edge" not in text or "aliases:" not in text:
+            problems.append(
+                f"{override_name} is missing the edge-only hermes-edge network alias"
+            )
         for needle, label in (
             ("cap_drop:", "capability drop"),
             ("no-new-privileges:true", "no-new-privileges"),
@@ -3837,16 +3809,15 @@ def remote_mode_config_problems(project: Project, state: dict[str, Any], mode: s
             content = caddyfile.read_text(encoding="utf-8")
             if "admin off" not in content:
                 problems.append("Caddyfile does not disable the admin API")
-            if expected_hermes:
-                expected_upstream = f"reverse_proxy {expected_hermes}:9120"
-                if expected_upstream not in content:
-                    problems.append(
-                        f"Caddyfile must proxy to the bounded Hermes edge address {expected_hermes}:9120"
-                    )
-                if "reverse_proxy hermes:9120" in content:
-                    problems.append(
-                        "Caddyfile uses the Compose service name and can bypass the bounded edge network"
-                    )
+            expected_upstream = f"reverse_proxy {CADDY_EDGE_UPSTREAM}"
+            if expected_upstream not in content:
+                problems.append(
+                    f"Caddyfile must proxy via the edge-only alias {CADDY_EDGE_UPSTREAM}"
+                )
+            if "reverse_proxy hermes:9120" in content:
+                problems.append(
+                    "Caddyfile uses the Compose service name and can bypass the bounded edge network"
+                )
             expected_domain = env_get(project, "SHELBOX_CADDY_DOMAIN") or ""
             if not expected_domain:
                 problems.append("SHELBOX_CADDY_DOMAIN is missing")
@@ -3935,12 +3906,9 @@ def remote_mode_config_problems(project: Project, state: dict[str, Any], mode: s
                             if isinstance(handlers, dict) and isinstance(handlers.get("/"), dict)
                             else None
                         )
-                        expected_proxy_url = (
-                            f"http://{expected_hermes}:9120" if expected_hermes else None
-                        )
-                        if expected_proxy_url and proxy != expected_proxy_url:
+                        if proxy != TAILSCALE_EDGE_UPSTREAM:
                             problems.append(
-                                f"Tailscale serve handler must proxy to the bounded Hermes edge address {expected_proxy_url}"
+                                f"Tailscale serve handler must proxy via the edge-only alias {TAILSCALE_EDGE_UPSTREAM}"
                             )
         expected_hostname = env_get(project, "SHELBOX_TAILSCALE_HOSTNAME")
         if not expected_hostname:
@@ -4074,16 +4042,15 @@ def remote_access_checks(
             normalized = []
             proxy_problems.append(str(exc))
         if mode in ("caddy", "tailscale"):
-            proxy_ip = (env_get(project, "SHELBOX_PROXY_EDGE_IP") or "").strip()
+            raw_subnet = (env_get(project, "SHELBOX_EDGE_SUBNET") or "").strip()
             try:
-                ipaddress.IPv4Address(proxy_ip)
-            except ValueError:
-                proxy_problems.append("SHELBOX_PROXY_EDGE_IP is missing or invalid")
+                expected_subnet = canonical_edge_subnet(raw_subnet)
+            except ShelfBoxError as exc:
+                proxy_problems.append(str(exc))
             else:
-                expected_proxy = f"{proxy_ip}/32"
-                if expected_proxy not in normalized and proxy_ip not in normalized:
+                if expected_subnet not in normalized:
                     proxy_problems.append(
-                        f"dashboard.trusted_proxies does not include {expected_proxy}"
+                        f"dashboard.trusted_proxies does not include bounded edge subnet {expected_subnet}"
                     )
         if trusted_raw and not isinstance(trusted_raw, list):
             proxy_problems.append("dashboard.trusted_proxies is not a list")
@@ -4539,8 +4506,7 @@ def status(project: Project) -> int:
         print("  trusted     : none")
     if mode in ("caddy", "tailscale"):
         subnet = env_get(project, "SHELBOX_EDGE_SUBNET") or "unset"
-        proxy_ip = env_get(project, "SHELBOX_PROXY_EDGE_IP") or "unset"
-        print(f"  edge proxy  : {proxy_ip} (subnet {subnet})")
+        print(f"  edge subnet : {subnet} (edge alias hermes-edge)")
     if mode == "caddy":
         domain = env_get(project, "SHELBOX_CADDY_DOMAIN") or "unset"
         print(f"  caddy domain: {domain}")
@@ -4759,7 +4725,7 @@ def cmd_remote_caddy(project: Project, args: argparse.Namespace) -> int:
     )
     print(f"Caddy HTTPS profile enabled for {result['domain']}")
     print(f"  public URL : {result['public_url']}")
-    print(f"  edge subnet: {result['subnet']} (proxy {result['proxy_ip']})")
+    print(f"  edge subnet: {result['subnet']} (edge alias hermes-edge)")
     print(f"  Caddyfile  : {result['caddyfile']}")
     for warning in result.get("warnings") or []:
         print(f"  warning    : {warning}")
@@ -4792,7 +4758,7 @@ def cmd_remote_tailscale(project: Project, args: argparse.Namespace) -> int:
     )
     print(f"Tailscale Serve tailnet profile enabled for {result['hostname']}")
     print(f"  public URL : {result['public_url']}")
-    print(f"  edge subnet: {result['subnet']} (proxy {result['proxy_ip']})")
+    print(f"  edge subnet: {result['subnet']} (edge alias hermes-edge)")
     print(f"  Serve config: {result['serve_config']}")
     for warning in result.get("warnings") or []:
         print(f"  warning    : {warning}")
@@ -4808,7 +4774,7 @@ def cmd_remote_show(project: Project, args: argparse.Namespace) -> int:
     print(f"Remote mode : {mode}")
     print(f"Public URL  : {env_get(project, 'SHELBOX_PUBLIC_URL') or 'none'}")
     print(f"Edge subnet : {env_get(project, 'SHELBOX_EDGE_SUBNET') or 'unset'}")
-    print(f"Proxy IP    : {env_get(project, 'SHELBOX_PROXY_EDGE_IP') or 'unset'}")
+    print("Edge alias  : hermes-edge")
     if env_get(project, "SHELBOX_CADDY_DOMAIN"):
         print(f"Caddy domain: {env_get(project, 'SHELBOX_CADDY_DOMAIN')}")
         print(f"Caddy TLS   : {env_get(project, 'SHELBOX_CADDY_TLS_MODE') or 'letsencrypt'}")

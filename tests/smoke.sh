@@ -478,7 +478,7 @@ PY
     grep -Fq '0 failed' "$LOG_DIR/cli-doctor-caddy.log" || fail "doctor reported a failure in Caddy mode."
     assert_eq "$(stat -c '%a' "$RUN_DIR/.shelbox")" "700" ".shelbox directory mode is not 0700."
     assert_eq "$(stat -c '%a' "$RUN_DIR/.shelbox/caddy/Caddyfile")" "600" "Caddyfile mode is not 0600."
-    grep -Fq 'reverse_proxy 172.30.0.3:9120' "$RUN_DIR/.shelbox/caddy/Caddyfile" || fail "Caddyfile does not target the bounded edge IP."
+    grep -Fq 'reverse_proxy hermes-edge:9120' "$RUN_DIR/.shelbox/caddy/Caddyfile" || fail "Caddyfile does not target the edge-only alias."
     ! grep -Fq 'reverse_proxy hermes:9120' "$RUN_DIR/.shelbox/caddy/Caddyfile" || fail "Caddyfile targets the default-network service name."
     if ! (cd "$RUN_DIR" && ./shelfbox remote local) >"$LOG_DIR/remote-local.log" 2>&1; then
       cat "$LOG_DIR/remote-local.log" >&2
