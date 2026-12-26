@@ -683,6 +683,65 @@ class RemoteCaddyTests(unittest.TestCase):
                 )
             pull.assert_not_called()
 
+    def test_switching_from_tailscale_stops_old_profile_and_rolls_back(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            project = make_project(
+                Path(tmp_name),
+                "SHELBOX_PROVIDER=self-hosted\n"
+                "SHELBOX_REMOTE_MODE=tailscale\n"
+                "COMPOSE_FILE=compose.yaml:compose.tailscale.yaml\n"
+                "SHELBOX_PUBLIC_URL=https://hermes.example.com\n"
+                "SHELBOX_EDGE_SUBNET=172.30.0.0/24\n"
+                "SHELBOX_TAILSCALE_HOSTNAME=hermes\n",
+            )
+            old_env = project.env_file.read_bytes()
+            ts_dir = project.root / ".shelbox" / "tailscale"
+            ts_dir.mkdir(parents=True)
+            old_serve = ts_dir / "serve.json"
+            old_serve.write_text('{"old":"tailscale"}\n', encoding="utf-8")
+            state = self._mock_caddy(project)
+            compose_calls = []
+            start_modes = []
+
+            def fake_compose(proj, *args, **kwargs):
+                compose_calls.append((args, sb.remote_mode(proj)))
+                return ok_proc()
+
+            def fake_start(proj, recreate=False):
+                start_modes.append((sb.remote_mode(proj), recreate))
+
+            with mock.patch.object(sb, "_require_real_provider", return_value=state), \
+                 mock.patch.object(sb, "host_port_in_use", return_value=False), \
+                 mock.patch.object(sb, "container_details", return_value={"running": True}), \
+                 mock.patch.object(sb, "hermes_backup"), \
+                 mock.patch.object(sb, "hermes_restore") as restore, \
+                 mock.patch.object(sb, "hermes_clear_backup"), \
+                 mock.patch.object(sb, "hermes_apply", return_value=state), \
+                 mock.patch.object(sb, "validate_caddyfile_with_image"), \
+                 mock.patch.object(sb, "compose", side_effect=fake_compose), \
+                 mock.patch.object(sb, "compose_volume_name", return_value="tailscale-vol"), \
+                 mock.patch.object(sb, "start_service", side_effect=fake_start), \
+                 mock.patch.object(sb, "wait_service_running"), \
+                 mock.patch.object(
+                     sb,
+                     "verify_runtime",
+                     return_value=[sb.Check("webapp health", False, "boom")],
+                 ):
+                with self.assertRaises(sb.ShelfBoxError) as caught:
+                    sb.apply_remote_caddy(
+                        project, domain="hermes.example.com", tls_mode="internal"
+                    )
+            self.assertIn("previous configuration restored", str(caught.exception))
+            self.assertGreaterEqual(len(compose_calls), 2)
+            self.assertEqual(compose_calls[0][0][:2], ("down", "--remove-orphans"))
+            self.assertEqual(compose_calls[0][1], "tailscale")
+            self.assertEqual(compose_calls[1][0][:2], ("down", "--remove-orphans"))
+            self.assertEqual(compose_calls[1][1], "caddy")
+            restore.assert_called_once()
+            self.assertEqual(project.env_file.read_bytes(), old_env)
+            self.assertEqual(old_serve.read_text(encoding="utf-8"), '{"old":"tailscale"}\n')
+            self.assertEqual(start_modes, [("caddy", True), ("tailscale", True)])
+
     def test_caddy_apply_provided_tls_copies_private_files(self):
         openssl = shutil.which("openssl")
         if not openssl:
@@ -889,6 +948,73 @@ class RemoteTailscaleTests(unittest.TestCase):
                 serve["Web"]["${TS_CERT_DOMAIN}:443"]["Handlers"]["/"]["Proxy"],
                 "http://hermes-edge:9120",
             )
+
+    def test_switching_from_caddy_stops_old_profile_and_rolls_back(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            project = make_project(
+                Path(tmp_name),
+                "SHELBOX_PROVIDER=self-hosted\n"
+                "SHELBOX_REMOTE_MODE=caddy\n"
+                "COMPOSE_FILE=compose.yaml:compose.caddy.yaml\n"
+                "SHELBOX_PUBLIC_URL=https://hermes.example.com\n"
+                "SHELBOX_EDGE_SUBNET=172.30.0.0/24\n"
+                "SHELBOX_CADDY_DOMAIN=hermes.example.com\n"
+                "SHELBOX_CADDY_TLS_MODE=internal\n",
+            )
+            old_env = project.env_file.read_bytes()
+            caddy_dir = project.root / ".shelbox" / "caddy"
+            caddy_dir.mkdir(parents=True)
+            caddyfile = caddy_dir / "Caddyfile"
+            caddyfile.write_text("old caddy config\n", encoding="utf-8")
+            state = self._state()
+            compose_calls = []
+            start_modes = []
+
+            def fake_compose(proj, *args, **kwargs):
+                compose_calls.append((args, sb.remote_mode(proj)))
+                return ok_proc()
+
+            def fake_start(proj, recreate=False):
+                start_modes.append((sb.remote_mode(proj), recreate))
+
+            with mock.patch.object(sb, "_require_real_provider", return_value=state), \
+                 mock.patch.object(sb, "check_tailscale_tun"), \
+                 mock.patch.object(sb, "container_details", return_value={"running": True}), \
+                 mock.patch.object(sb, "compose_volume_name", return_value=None), \
+                 mock.patch.object(sb, "project_compose_name", return_value="project"), \
+                 mock.patch.object(sb, "hermes_backup"), \
+                 mock.patch.object(sb, "hermes_restore") as restore, \
+                 mock.patch.object(sb, "hermes_clear_backup"), \
+                 mock.patch.object(sb, "hermes_apply", return_value=state), \
+                 mock.patch.object(sb, "compose", side_effect=fake_compose), \
+                 mock.patch.object(sb, "ensure_image_available"), \
+                 mock.patch.object(sb, "write_tailscale_auth_key"), \
+                 mock.patch.object(sb, "start_service", side_effect=fake_start), \
+                 mock.patch.object(
+                     sb,
+                     "wait_tailscale_ready",
+                     side_effect=sb.ShelfBoxError("login failed"),
+                 ), \
+                 mock.patch.object(sb, "remove_aux_volume"):
+                with self.assertRaises(sb.ShelfBoxError) as caught:
+                    sb.apply_remote_tailscale(
+                        project,
+                        hostname="hermes",
+                        auth_key="tskey-auth-testkey123",
+                        public_url="https://hermes.tailnet.ts.net",
+                    )
+            self.assertIn("login failed", str(caught.exception))
+            self.assertIn("previous configuration restored", str(caught.exception))
+            self.assertGreaterEqual(len(compose_calls), 2)
+            self.assertEqual(compose_calls[0][0][:2], ("down", "--remove-orphans"))
+            self.assertEqual(compose_calls[0][1], "caddy")
+            self.assertEqual(compose_calls[1][0][:2], ("down", "--remove-orphans"))
+            self.assertEqual(compose_calls[1][1], "tailscale")
+            restore.assert_called_once()
+            self.assertEqual(project.env_file.read_bytes(), old_env)
+            self.assertEqual(caddyfile.read_text(encoding="utf-8"), "old caddy config\n")
+            self.assertFalse((project.root / ".shelbox" / "tailscale").exists())
+            self.assertEqual(start_modes, [("tailscale", True), ("caddy", True)])
 
     def test_tailscale_rejects_bad_inputs_before_writes(self):
         with tempfile.TemporaryDirectory() as tmp_name:

@@ -2913,6 +2913,16 @@ def _service_running(project: Project, service: str) -> bool:
     return bool(service_container_details(project, service)["running"])
 
 
+def _profile_stack_running(project: Project, mode: str) -> bool:
+    if bool(container_details(project)["running"]):
+        return True
+    if mode == "caddy":
+        return _service_running(project, "caddy")
+    if mode == "tailscale":
+        return _service_running(project, "tailscale")
+    return False
+
+
 def wait_service_running(
     project: Project, service: str, *, timeout: float = 45.0, interval: float = 1.0
 ) -> None:
@@ -3521,7 +3531,7 @@ def apply_remote_caddy(
         if project.env_file.is_file()
         else 0o600
     )
-    was_running = bool(container_details(project)["running"])
+    was_running = _profile_stack_running(project, old_mode)
     old_tailscale_volume = (
         compose_volume_name(project, "tailscale-state") if old_mode == "tailscale" else None
     )
@@ -3534,6 +3544,7 @@ def apply_remote_caddy(
     }
     hermes_backup(project)
     env_written = False
+    old_profile_stopped = False
     try:
         caddyfile = prepare_caddy_files(
             project,
@@ -3548,6 +3559,14 @@ def apply_remote_caddy(
             https_port=https_port,
             validate=True,
         )
+        if old_mode != "local" and old_mode != "caddy":
+            old_profile_stopped = True
+            proc = compose(project, "down", "--remove-orphans", timeout=300)
+            if proc.returncode != 0:
+                raise ShelfBoxError(
+                    "cannot stop previous remote-access profile: "
+                    + _tail(proc.stderr or proc.stdout)
+                )
         hermes_apply(
             project,
             {
@@ -3623,7 +3642,7 @@ def apply_remote_caddy(
         if was_running:
             with contextlib.suppress(Exception):
                 start_service(project, recreate=True)
-        elif not env_written:
+        elif not env_written and not old_profile_stopped:
             with contextlib.suppress(Exception):
                 compose(project, "down", "--remove-orphans", timeout=300)
         hermes_clear_backup(project)
@@ -3685,7 +3704,7 @@ def apply_remote_tailscale(
         if project.env_file.is_file()
         else 0o600
     )
-    was_running = bool(container_details(project)["running"])
+    was_running = _profile_stack_running(project, old_mode)
     old_tailscale_volume = (
         compose_volume_name(project, "tailscale-state") if old_mode == "tailscale" else None
     )
@@ -3697,6 +3716,7 @@ def apply_remote_tailscale(
     old_serve = _snapshot_file(tailscale_dir / "serve.json")
     hermes_backup(project)
     env_written = False
+    old_profile_stopped = False
     try:
         ensure_private_dir(project.root / ".shelbox")
         ensure_private_dir(tailscale_dir)
@@ -3705,6 +3725,14 @@ def apply_remote_tailscale(
             render_tailscale_serve(TAILSCALE_EDGE_UPSTREAM),
             mode=0o600,
         )
+        if old_mode != "local" and old_mode != "tailscale":
+            old_profile_stopped = True
+            proc = compose(project, "down", "--remove-orphans", timeout=300)
+            if proc.returncode != 0:
+                raise ShelfBoxError(
+                    "cannot stop previous remote-access profile: "
+                    + _tail(proc.stderr or proc.stdout)
+                )
         _write_remote_env(
             project,
             mode="tailscale",
@@ -3766,7 +3794,7 @@ def apply_remote_tailscale(
         if was_running:
             with contextlib.suppress(Exception):
                 start_service(project, recreate=True)
-        elif not env_written:
+        elif not env_written and not old_profile_stopped:
             with contextlib.suppress(Exception):
                 compose(project, "down", "--remove-orphans", timeout=300)
         if old_mode != "tailscale":
