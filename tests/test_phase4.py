@@ -208,6 +208,7 @@ class UpdateSelectionAndIdentityTests(unittest.TestCase):
         self.assertNotIn(OLD_REF, env_text)
 
 
+@unittest.skipUnless(shutil.which("docker"), "requires Docker CLI for Compose resolution")
 class ReleaseUpgradeTests(unittest.TestCase):
     def _old_project(self, root: Path) -> sb.Project:
         project = make_project(root)
@@ -340,6 +341,17 @@ class ReleaseUpgradeTests(unittest.TestCase):
             with self.assertRaises(sb.ShelfBoxError) as caught:
                 sb.upgrade_release(project, bad_meta)
             self.assertIn("tag does not match", str(caught.exception))
+
+    def test_release_archive_requires_complete_file_hashes(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            project = self._old_project(root / "project")
+            missing = make_release_archive(
+                root / "missing", version="0.2.3", metadata_overrides={"files": {}}
+            )
+            with self.assertRaises(sb.ShelfBoxError) as caught:
+                sb.upgrade_release(project, missing)
+            self.assertIn("missing file hashes", str(caught.exception))
 
 
 class RedactionAndBackupVisibilityTests(unittest.TestCase):

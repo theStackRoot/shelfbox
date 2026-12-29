@@ -11,6 +11,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -471,6 +472,7 @@ class PublicHermesInterfaceTests(unittest.TestCase):
             self.assertIn("--status", script)
 
 
+@unittest.skipUnless(shutil.which("docker"), "requires Docker CLI for Compose resolution")
 class SemanticComposeCheckTests(unittest.TestCase):
     def _compose_payload(self, project):
         return sb.compose_config(project)
@@ -936,6 +938,7 @@ class BrowserHandoffTests(unittest.TestCase):
             self.assertIsNone(handoff.credentials)
 
 
+@unittest.skipUnless(shutil.which("docker"), "requires Docker CLI for Compose resolution")
 class InstallerTests(unittest.TestCase):
     def test_installer_is_thin_delegation_to_python_cli(self):
         text = (PROJECT_ROOT / "install.sh").read_text(encoding="utf-8")

@@ -15,10 +15,11 @@ usage() {
   cat <<'EOF'
 Usage: ./install.sh [options]
 
-Deploy or reconcile Shelfbox on this Linux host. The installer performs host
-preflight checks and delegates installation and reconciliation to the Shelfbox
-Python CLI. On first install it asks for a Webapp username and a hidden
-password (minimum 12 characters). Terminal setup is the default.
+Deploy or reconcile Shelfbox on this Linux or macOS host with Docker (Docker
+Desktop on macOS). The installer performs host preflight checks and delegates
+installation and reconciliation to the Shelfbox Python CLI. On first install it
+asks for a Webapp username and a hidden password (minimum 12 characters).
+Terminal setup is the default.
 
 Options:
   --webapp-username USER     Webapp username for first-run setup (no whitespace).
@@ -100,12 +101,24 @@ env_value() {
 }
 
 preflight() {
-  [ "$(uname -s)" = "Linux" ] || die "Shelfbox supports Linux only."
+  case "$(uname -s)" in
+    Linux) ;;
+    Darwin)
+      local path_dir
+      for path_dir in /Applications/Docker.app/Contents/Resources/bin /opt/homebrew/bin /usr/local/bin; do
+        if [ -d "$path_dir" ]; then
+          PATH="${path_dir}:${PATH}"
+        fi
+      done
+      export PATH
+      ;;
+    *) die "Shelfbox supports Linux and macOS with Docker Desktop only." ;;
+  esac
   case "$(uname -m)" in
     x86_64|amd64|aarch64|arm64) ;;
     *) die "Unsupported CPU architecture '$(uname -m)'. Supported: amd64 and arm64." ;;
   esac
-  command -v docker >/dev/null 2>&1 || die "Docker CLI not found. Install Docker Engine $MIN_DOCKER_VERSION or newer with the Compose plugin."
+  command -v docker >/dev/null 2>&1 || die "Docker CLI not found. Install Docker Engine $MIN_DOCKER_VERSION or newer with the Compose plugin (Docker Desktop on macOS)."
   command -v curl >/dev/null 2>&1 || die "curl not found. Install curl."
   command -v python3 >/dev/null 2>&1 || die "python3 not found. Shelfbox requires Python $MIN_PYTHON_VERSION or newer."
   local tool

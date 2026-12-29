@@ -1,6 +1,6 @@
 # Shelfbox
 
-Shelfbox is a production-oriented Linux server product for running the official Hermes Agent Docker image as a single-owner, single-host deployment. It provides a terminal CLI, the official Hermes Webapp, verified releases, and host-side backup, update, and recovery workflows.
+Shelfbox is a production-oriented Linux server product for running the official Hermes Agent Docker image as a single-owner, single-host deployment, with local macOS Docker Desktop support. It provides a terminal CLI, the official Hermes Webapp, verified releases, and host-side backup, update, and recovery workflows.
 
 Shelfbox is not a desktop app, a permanent management console, or a multi-user platform. Hermes owns onboarding, model setup, profiles, agents, messaging, and application backups. The official Webapp is on port `9120`; the deprecated `9119` dashboard is unsupported.
 
@@ -12,13 +12,13 @@ Shelfbox is not a desktop app, a permanent management console, or a multi-user p
 - Local-only basic auth bootstrap, self-hosted OIDC, and Nous Portal OAuth provider selection.
 - Opt-in Caddy HTTPS and Tailscale Serve profiles with a bounded edge network and no public Hermes ports.
 - Stopped-volume backups with manifests and SHA-256 checksums; validated restore with safety copy.
-- Host-side digest-pinned Hermes image updates with pre-update backup and rollback.
-- `status`, `doctor`, `logs`, lifecycle, provider, remote, backup, restore, update, and uninstall commands.
+- Host-side digest-pinned Hermes image updates with pre-update backup, disk-space preflight, and rollback.
+- `status`, `doctor`, `monitor`, `logs`, lifecycle, provider, remote, backup, restore, update, and uninstall commands.
 - Versioned release archives with checksums, changelog, release notes, SBOM, and build provenance.
 
 ## Requirements
 
-- Linux on `amd64` or `arm64`; tested on Ubuntu 24.04 LTS in CI.
+- Linux on `amd64` or `arm64`; tested on Ubuntu 24.04 LTS in CI. Local loopback operation is also supported on macOS with Docker Desktop.
 - Docker Engine `24.0.0` or newer with the Compose plugin `2.21.0` or newer.
 - Python `3.10` or newer and `curl`; normal-user access to Docker.
 - At least 2 GiB free disk and 1 GB RAM; 5 GiB free disk, 2–4 GB RAM, and 2 CPUs recommended.
@@ -27,7 +27,19 @@ Shelfbox is not a desktop app, a permanent management console, or a multi-user p
 
 See [docs/support-matrix.md](docs/support-matrix.md) for the exact support contract. Unsupported host configurations fail preflight.
 
-## Install from a verified release
+## Install
+
+### One-command install
+
+On Linux or macOS with Docker already installed and running (Docker Desktop on macOS):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/theStackRoot/shelfbox/main/get.sh | bash
+```
+
+The bootstrapper downloads the latest stable release, verifies its SHA-256 checksum and archive contents, extracts it into `$HOME/shelfbox`, and runs `./install.sh`. It passes install flags after `bash -s --`, supports `SHELBOX_VERSION` and `SHELBOX_INSTALL_DIR`, and uses `release upgrade` when pointed at an existing installation. It does not install Docker or Python. See [docs/installation.md](docs/installation.md#one-command-install).
+
+### Install from a verified release
 
 Download the release archive, checksums, SBOM, and release notes from GitHub Releases. Verify the archive before extracting it:
 
@@ -62,6 +74,7 @@ Run commands from the Shelfbox directory:
 | --- | --- |
 | `./shelfbox status [--json]` | Show Shelfbox version, Hermes image pin, container, Webapp listener/auth gate, provider, remote mode, volume, and latest backup age. |
 | `./shelfbox doctor [--quiet] [--json]` | Check support-matrix versions, resolved-Compose hardening, exposure, auth, remote files, backups, and disk. |
+| `./shelfbox monitor` | Run doctor checks for scheduled monitoring and notify only when health state changes. |
 | `./shelfbox diagnostics [--logs]` | Write a local owner-only redacted support archive; logs require explicit opt-in. |
 | `./shelfbox logs [-f] [--tail N]` | Read Hermes container logs. |
 | `./shelfbox start` / `stop` / `restart` | Control the service and verify health. |
@@ -92,6 +105,7 @@ Read [docs/product-contract.md](docs/product-contract.md), [docs/remote-access.m
 
 - [Product contract](docs/product-contract.md) — scope, ownership, versions, compatibility, and non-goals.
 - [Support matrix](docs/support-matrix.md) — supported hosts, versions, and tested configurations.
+- [Production readiness](docs/production-readiness.md) — operational controls for hosts, network, backups, monitoring, updates, releases, and incidents.
 - [Installation](docs/installation.md) — verified archive install, configuration, and non-interactive setup.
 - [First run](docs/first-run.md) — Webapp access and provider onboarding.
 - [Daily operations](docs/operations.md) — CLI commands, Compose access, and lifecycle.
@@ -105,7 +119,7 @@ Read [docs/product-contract.md](docs/product-contract.md), [docs/remote-access.m
 
 ## Development
 
-Unit tests do not require Docker:
+Unit tests run without Docker; tests that resolve Compose files locally skip when the Docker CLI is unavailable:
 
 ```bash
 python3 -m unittest discover -s tests -p 'test_*.py' -v

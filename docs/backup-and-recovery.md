@@ -11,10 +11,11 @@ Shelfbox host backups are the authoritative disaster-recovery archive for Hermes
 
 The backup command:
 
-1. Stops the Hermes service so SQLite state is consistent.
-2. Archives the named `/opt/data` volume with a manifest and SHA-256 sidecar.
-3. Restarts Hermes and verifies health.
-4. Prunes old regular backups, keeping the newest 7 by default (`--keep 0` keeps all). Safety archives from restore and pre-update snapshots are retained separately.
+1. Refuses before stopping Hermes when less than 2 GiB of disk space is free.
+2. Stops the Hermes service so SQLite state is consistent.
+3. Archives the named `/opt/data` volume with a manifest and SHA-256 sidecar.
+4. Restarts Hermes and verifies health.
+5. Prunes old regular backups, keeping the newest 7 by default (`--keep 0` keeps all). Safety archives from restore and pre-update snapshots are retained separately, newest 3 per kind; failed recovery paths keep the archive named in the error.
 
 Archives live in `backups/` with owner-only permissions. They contain Hermes credentials, provider keys, OIDC secrets or references, sessions, memories, skills, and workspace data, and they are **not encrypted**. Protect them accordingly.
 
@@ -60,7 +61,7 @@ Restore copies the archive and checksum into a private staging directory, valida
 
 ## Routine backup automation
 
-Schedule backups from your own user account; Shelfbox installs no timer or root service. Example user cron entry:
+Schedule backups from your own user account; Shelfbox installs no timer or root service. Example user cron entry on Linux or macOS:
 
 ```cron
 17 4 * * * cd /home/you/shelfbox && ./shelfbox backup >> /home/you/.local/state/shelfbox-backup.log 2>&1
@@ -88,6 +89,8 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 ```
+
+Add `OnFailure=shelfbox-monitor.service` to the backup service to run the monitor immediately after a failed backup, and see [operations.md](operations.md#monitoring-and-alerts) for the monitor timer and optional `hooks/notify.sh` alert hook.
 
 Scheduled runs inherit the mutation lock and fail cleanly with a non-zero exit status when another operation is active or backup verification fails. Do not overlap backups with manual updates or remote profile changes, and do not run a second gateway container against the `/opt/data` volume during backup or recovery. Hermes's WAL-safe `hermes backup` inside the container is a complementary app-level tool, not host disaster recovery; the stopped-volume archive remains authoritative. `./shelfbox status` shows latest backup age and `./shelfbox doctor` warns when no recent regular backup exists and fails on a stale backup.
 
