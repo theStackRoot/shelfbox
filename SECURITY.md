@@ -36,7 +36,8 @@ Reports are reviewed and handled on a best-effort basis. Confirmed issues are fi
 - **Docker access is root-equivalent:** Membership in the `docker` group or access to the Docker socket is privileged host access. Do not give it to untrusted users.
 - **Remote access:** Basic auth is local-only. Remote profiles require self-hosted OIDC or Nous Portal OAuth. Public Hermes ports, Tailscale Funnel, wildcard trusted proxies, and the deprecated `9119` dashboard are unsupported.
 - **Backups and state:** Backups, `.env`, `.shelbox/`, and the Hermes data volume contain secrets and user data. Backups are unencrypted by default. Protect, encrypt, and copy them securely.
-- **Secrets handling:** Shelfbox must not pass secrets in command arguments, logs, Compose output, or host `.env`; passwords use standard input. If you find a secret leak, treat it as a security issue and rotate the exposed credential.
+- **Secrets handling:** Shelfbox must not pass secrets in command arguments, logs, Compose output, or host `.env`; passwords use standard input. Known secret values and secret-shaped patterns are redacted from command errors and local diagnostics. If you find a secret leak, treat it as a security issue and rotate the exposed credential.
+- **Diagnostics:** `./shelfbox diagnostics` writes a local owner-only archive and never uploads it. Log excerpts require explicit `--logs` opt-in because container and Hermes logs may contain user data. Review archives before sharing.
 - **Release integrity:** Production installs should use verified release archives with checksum verification and, where available, GitHub build provenance. Untagged branches and custom images are unsupported.
 
 Third-party vulnerabilities in Hermes Agent, Caddy, Tailscale, Docker, or the host operating system are generally outside Shelfbox's code scope, but report them if Shelfbox's configuration or documentation makes them worse.

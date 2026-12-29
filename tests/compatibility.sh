@@ -32,11 +32,15 @@ run_hermes() {
 run_checked() {
   local description=$1
   shift
-  local output
-  if ! output=$(run_hermes "$@" 2>&1); then
+  local output stderr_file
+  stderr_file=$(mktemp)
+  if ! output=$(run_hermes "$@" 2>"$stderr_file"); then
+    cat "$stderr_file" >&2
     printf '%s\n' "$output" >&2
+    rm -f "$stderr_file"
     fail "$description failed on $REF"
   fi
+  rm -f "$stderr_file"
   printf '%s' "$output"
 }
 
@@ -62,9 +66,20 @@ for REF in "$@"; do
     grep -q 'usage: hermes config' <<<"$config_help" || fail "hermes config $action is unavailable"
   done
 
+  run_checked "python yaml support" python3 -c 'import yaml; print(yaml.__version__)' >/dev/null
   run_checked "hermes config set webapp.enabled true" hermes config set webapp.enabled true >/dev/null
   enabled=$(run_checked "hermes config get webapp.enabled" hermes config get webapp.enabled --json)
   [ "$enabled" = "true" ] || fail "hermes config get did not return the written value"
+  run_checked "hermes config set self-hosted issuer" hermes config set --force dashboard.oauth.self_hosted.issuer https://idp.example.com/realms/hermes >/dev/null
+  issuer=$(run_checked "hermes config get self-hosted issuer" hermes config get dashboard.oauth.self_hosted.issuer --json)
+  [ "$issuer" = '"https://idp.example.com/realms/hermes"' ] || fail "self-hosted OIDC issuer config key was not stored"
+  run_checked "hermes config set trusted proxies" hermes config set dashboard.trusted_proxies '["172.30.0.0/24"]' >/dev/null
+  proxies=$(run_checked "hermes config get trusted proxies" hermes config get dashboard.trusted_proxies --json)
+  [ "$proxies" = '["172.30.0.0/24"]' ] || fail "dashboard.trusted_proxies was not stored as a list"
+  run_checked "hermes config set disabled plugins" hermes config set plugins.disabled '["dashboard_auth/basic"]' >/dev/null
+  disabled_plugins=$(run_checked "hermes config get disabled plugins" hermes config get plugins.disabled --json)
+  [ "$disabled_plugins" = '["dashboard_auth/basic"]' ] || fail "plugins.disabled was not stored as a list"
+  run_checked "hermes config unset self-hosted issuer" hermes config unset dashboard.oauth.self_hosted.issuer >/dev/null
 
   password="Shelfbox-Compat-Password-9f3a7c!"
   if ! password_output=$(printf '%s\n' "$password" | run_hermes \

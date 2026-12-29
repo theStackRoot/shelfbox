@@ -563,14 +563,18 @@ class RollbackReportingTests(unittest.TestCase):
             archive.parent.mkdir(parents=True, exist_ok=True)
             archive.write_bytes(b"archive")
             bad = [sb.Check("webapp health", False, "broken")]
+            ok_proc = subprocess.CompletedProcess(["compose"], 0, b"", b"")
             with mock.patch.object(sb, "_image_present", return_value=True), \
                  mock.patch.object(sb, "ensure_target_runs_here", return_value=None), \
                  mock.patch.object(sb, "_pull_image"), \
+                 mock.patch.object(sb, "verify_pulled_image"), \
+                 mock.patch.object(sb, "probe_hermes_image"), \
                  mock.patch.object(sb, "container_details", return_value={"running": True}), \
                  mock.patch.object(sb, "stop_service"), \
                  mock.patch.object(sb, "create_archive", return_value=archive), \
                  mock.patch.object(sb, "start_service"), \
-                 mock.patch.object(sb, "compose"), \
+                 mock.patch.object(sb, "compose", return_value=ok_proc), \
+                 mock.patch.object(sb, "project_volume_name", return_value="test-volume"), \
                  mock.patch.object(
                      sb, "load_volume_data", side_effect=RuntimeError("disk full")
                  ), \

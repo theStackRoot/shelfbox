@@ -46,8 +46,8 @@ jobs:
 
       - name: Shell syntax and lint checks
         run: |
-          bash -n install.sh tests/smoke.sh tests/compatibility.sh scripts/verify-release-build.sh
-          shellcheck --severity=error install.sh tests/smoke.sh tests/compatibility.sh scripts/verify-release-build.sh
+          bash -n install.sh tests/smoke.sh tests/upgrade-smoke.sh tests/compatibility.sh scripts/verify-release-build.sh
+          shellcheck --severity=error install.sh tests/smoke.sh tests/upgrade-smoke.sh tests/compatibility.sh scripts/verify-release-build.sh
 
       - name: Unit tests
         run: python3 -m unittest discover -s tests -p 'test_*.py' -v
@@ -162,3 +162,8 @@ jobs:
         env:
           SHELFBOX_TEST_ROOT: ${{ runner.temp }}/shelfbox-smoke
         run: tests/smoke.sh
+
+      - name: Run Hermes image upgrade smoke from v1.0.8 to v1.1.2
+        env:
+          SHELFBOX_TEST_ROOT: ${{ runner.temp }}/shelfbox-smoke
+        run: tests/upgrade-smoke.sh

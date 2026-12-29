@@ -357,6 +357,11 @@ class RenderAndEnvTests(unittest.TestCase):
 
 
 class ProviderConfigTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(sb, "probe_hermes_image")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_provider_config_problem_cases(self):
         self.assertIsNone(sb.provider_config_problem(state_basic(), "basic"))
         bad_basic = state_basic(basic_configured=False)
@@ -426,10 +431,7 @@ class ProviderConfigTests(unittest.TestCase):
             )
             with mock.patch.object(sb, "hermes_config_state", return_value=state), \
                  mock.patch.object(sb, "container_details", return_value={"running": False}), \
-                 mock.patch.object(sb, "hermes_backup"), \
                  mock.patch.object(sb, "hermes_apply", side_effect=fake_apply), \
-                 mock.patch.object(sb, "hermes_clear_backup"), \
-                 mock.patch.object(sb, "hermes_restore"), \
                  mock.patch.object(sb, "hermes_command") as helper_cmd:
                 result = sb.set_provider(
                     project,
@@ -493,10 +495,7 @@ class ProviderConfigTests(unittest.TestCase):
             with mock.patch.object(
                 sb, "hermes_config_state", return_value=registered_state
             ), mock.patch.object(sb, "container_details", return_value={"running": False}), \
-                 mock.patch.object(sb, "hermes_backup"), \
                  mock.patch.object(sb, "hermes_apply", side_effect=fake_apply), \
-                 mock.patch.object(sb, "hermes_clear_backup"), \
-                 mock.patch.object(sb, "hermes_restore"), \
                  mock.patch.object(
                      sb, "hermes_command", return_value=ok_proc()
                  ) as helper_cmd:
@@ -512,7 +511,8 @@ class ProviderConfigTests(unittest.TestCase):
             self.assertIn("--public-url", args)
             self.assertIn("https://hermes.example.com", args)
             self.assertEqual(applied[-1]["provider"], "nous")
-            self.assertEqual(applied[-1]["nous"]["client_id"], "agent:abc")
+            self.assertEqual(applied[-1]["public_url"], "https://hermes.example.com")
+            self.assertNotIn("nous", applied[-1])
             self.assertEqual(sb.env_get(project, "SHELBOX_PROVIDER"), "nous")
 
     def test_failed_nous_registration_restores_env_and_config(self):
@@ -524,18 +524,14 @@ class ProviderConfigTests(unittest.TestCase):
             )
             with mock.patch.object(sb, "hermes_config_state", return_value=state_basic()), \
                  mock.patch.object(sb, "container_details", return_value={"running": False}), \
-                 mock.patch.object(sb, "hermes_backup"), \
                  mock.patch.object(sb, "hermes_apply", return_value=state_basic()), \
-                 mock.patch.object(sb, "hermes_command", return_value=failed), \
-                 mock.patch.object(sb, "hermes_restore") as restore, \
-                 mock.patch.object(sb, "hermes_clear_backup"):
+                 mock.patch.object(sb, "hermes_command", return_value=failed):
                 with self.assertRaises(sb.ShelfBoxError) as caught:
                     sb.set_provider(
                         project, "nous", public_url="https://hermes.example.com"
                     )
             self.assertIn("registration failed", str(caught.exception))
             self.assertIn("auth add nous", str(caught.exception))
-            restore.assert_called_once()
             self.assertEqual(project.env_file.read_bytes(), before)
 
 
@@ -561,6 +557,9 @@ class RemoteCaddyTests(unittest.TestCase):
         patcher = mock.patch.object(sb, "host_route_subnets", return_value=[])
         patcher.start()
         self.addCleanup(patcher.stop)
+        probe = mock.patch.object(sb, "probe_hermes_image")
+        probe.start()
+        self.addCleanup(probe.stop)
 
     def _mock_caddy(self, project, *, state=None, running=True):
         state = state or state_basic(
@@ -584,9 +583,6 @@ class RemoteCaddyTests(unittest.TestCase):
             with mock.patch.object(sb, "_require_real_provider", return_value=state), \
                  mock.patch.object(sb, "host_port_in_use", return_value=False), \
                  mock.patch.object(sb, "container_details", return_value={"running": True}), \
-                 mock.patch.object(sb, "hermes_backup"), \
-                 mock.patch.object(sb, "hermes_restore"), \
-                 mock.patch.object(sb, "hermes_clear_backup"), \
                  mock.patch.object(
                      sb, "hermes_apply", side_effect=lambda proj, payload: applied.append(dict(payload)) or state
                  ), \
@@ -644,9 +640,6 @@ class RemoteCaddyTests(unittest.TestCase):
             with mock.patch.object(sb, "_require_real_provider", return_value=state), \
                  mock.patch.object(sb, "host_port_in_use", return_value=False), \
                  mock.patch.object(sb, "container_details", return_value={"running": True}), \
-                 mock.patch.object(sb, "hermes_backup"), \
-                 mock.patch.object(sb, "hermes_restore"), \
-                 mock.patch.object(sb, "hermes_clear_backup"), \
                  mock.patch.object(sb, "hermes_apply", return_value=state), \
                  mock.patch.object(sb, "validate_caddyfile_with_image") as validate_image, \
                  mock.patch.object(sb, "start_service"), \
@@ -713,11 +706,9 @@ class RemoteCaddyTests(unittest.TestCase):
             with mock.patch.object(sb, "_require_real_provider", return_value=state), \
                  mock.patch.object(sb, "host_port_in_use", return_value=False), \
                  mock.patch.object(sb, "container_details", return_value={"running": True}), \
-                 mock.patch.object(sb, "hermes_backup"), \
-                 mock.patch.object(sb, "hermes_restore") as restore, \
-                 mock.patch.object(sb, "hermes_clear_backup"), \
                  mock.patch.object(sb, "hermes_apply", return_value=state), \
                  mock.patch.object(sb, "validate_caddyfile_with_image"), \
+                 mock.patch.object(sb, "project_volume_name", return_value="test-volume"), \
                  mock.patch.object(sb, "compose", side_effect=fake_compose), \
                  mock.patch.object(sb, "compose_volume_name", return_value="tailscale-vol"), \
                  mock.patch.object(sb, "start_service", side_effect=fake_start), \
@@ -725,19 +716,23 @@ class RemoteCaddyTests(unittest.TestCase):
                  mock.patch.object(
                      sb,
                      "verify_runtime",
-                     return_value=[sb.Check("webapp health", False, "boom")],
+                     side_effect=[
+                         [sb.Check("webapp health", False, "boom")],
+                         [sb.Check("webapp health", True, "ok")],
+                     ],
                  ):
                 with self.assertRaises(sb.ShelfBoxError) as caught:
                     sb.apply_remote_caddy(
                         project, domain="hermes.example.com", tls_mode="internal"
                     )
             self.assertIn("previous configuration restored", str(caught.exception))
-            self.assertGreaterEqual(len(compose_calls), 2)
-            self.assertEqual(compose_calls[0][0][:2], ("down", "--remove-orphans"))
-            self.assertEqual(compose_calls[0][1], "tailscale")
-            self.assertEqual(compose_calls[1][0][:2], ("down", "--remove-orphans"))
-            self.assertEqual(compose_calls[1][1], "caddy")
-            restore.assert_called_once()
+            down_calls = [
+                call for call in compose_calls
+                if call[0][:2] == ("down", "--remove-orphans")
+            ]
+            self.assertGreaterEqual(len(down_calls), 2)
+            self.assertEqual(down_calls[0][1], "tailscale")
+            self.assertEqual(down_calls[1][1], "caddy")
             self.assertEqual(project.env_file.read_bytes(), old_env)
             self.assertEqual(old_serve.read_text(encoding="utf-8"), '{"old":"tailscale"}\n')
             self.assertEqual(start_modes, [("caddy", True), ("tailscale", True)])
@@ -778,9 +773,6 @@ class RemoteCaddyTests(unittest.TestCase):
             with mock.patch.object(sb, "_require_real_provider", return_value=state), \
                  mock.patch.object(sb, "host_port_in_use", return_value=False), \
                  mock.patch.object(sb, "container_details", return_value={"running": False}), \
-                 mock.patch.object(sb, "hermes_backup"), \
-                 mock.patch.object(sb, "hermes_restore"), \
-                 mock.patch.object(sb, "hermes_clear_backup"), \
                  mock.patch.object(sb, "hermes_apply", return_value=state), \
                  mock.patch.object(sb, "validate_caddyfile_with_image"), \
                  mock.patch.object(sb, "start_service"), \
@@ -842,9 +834,6 @@ class RemoteCaddyTests(unittest.TestCase):
             with mock.patch.object(sb, "_require_real_provider", return_value=state), \
                  mock.patch.object(sb, "host_port_in_use", return_value=False), \
                  mock.patch.object(sb, "container_details", return_value={"running": True}), \
-                 mock.patch.object(sb, "hermes_backup"), \
-                 mock.patch.object(sb, "hermes_restore") as restore, \
-                 mock.patch.object(sb, "hermes_clear_backup"), \
                  mock.patch.object(sb, "hermes_apply", return_value=state), \
                  mock.patch.object(sb, "validate_caddyfile_with_image"), \
                  mock.patch.object(sb, "start_service"), \
@@ -852,9 +841,13 @@ class RemoteCaddyTests(unittest.TestCase):
                  mock.patch.object(
                      sb,
                      "verify_runtime",
-                     return_value=[sb.Check("webapp health", False, "boom")],
+                     side_effect=[
+                         [sb.Check("webapp health", False, "boom")],
+                         [sb.Check("webapp health", True, "ok")],
+                     ],
                  ), \
-                 mock.patch.object(sb, "compose"), \
+                 mock.patch.object(sb, "project_volume_name", return_value="test-volume"), \
+                 mock.patch.object(sb, "compose", return_value=ok_proc()), \
                  mock.patch.object(sb, "compose_volume_name", return_value=None), \
                  mock.patch.object(sb, "public_listener_problems", return_value=[]):
                 with self.assertRaises(sb.ShelfBoxError) as caught:
@@ -862,7 +855,6 @@ class RemoteCaddyTests(unittest.TestCase):
                         project, domain="hermes.example.com", tls_mode="internal"
                     )
             self.assertIn("previous configuration restored", str(caught.exception))
-            restore.assert_called_once()
             self.assertEqual(project.env_file.read_bytes(), before)
             self.assertFalse((project.root / ".shelbox").exists())
 
@@ -872,6 +864,9 @@ class RemoteTailscaleTests(unittest.TestCase):
         patcher = mock.patch.object(sb, "host_route_subnets", return_value=[])
         patcher.start()
         self.addCleanup(patcher.stop)
+        probe = mock.patch.object(sb, "probe_hermes_image")
+        probe.start()
+        self.addCleanup(probe.stop)
 
     def _state(self):
         return state_basic(
@@ -897,9 +892,6 @@ class RemoteTailscaleTests(unittest.TestCase):
                  mock.patch.object(sb, "container_details", return_value={"running": True}), \
                  mock.patch.object(sb, "compose_volume_name", return_value=None), \
                  mock.patch.object(sb, "project_compose_name", return_value="project"), \
-                 mock.patch.object(sb, "hermes_backup"), \
-                 mock.patch.object(sb, "hermes_restore"), \
-                 mock.patch.object(sb, "hermes_clear_backup"), \
                  mock.patch.object(
                      sb, "hermes_apply", side_effect=lambda proj, payload: applied.append(dict(payload)) or state
                  ), \
@@ -980,11 +972,9 @@ class RemoteTailscaleTests(unittest.TestCase):
             with mock.patch.object(sb, "_require_real_provider", return_value=state), \
                  mock.patch.object(sb, "check_tailscale_tun"), \
                  mock.patch.object(sb, "container_details", return_value={"running": True}), \
+                 mock.patch.object(sb, "project_volume_name", return_value="test-volume"), \
                  mock.patch.object(sb, "compose_volume_name", return_value=None), \
                  mock.patch.object(sb, "project_compose_name", return_value="project"), \
-                 mock.patch.object(sb, "hermes_backup"), \
-                 mock.patch.object(sb, "hermes_restore") as restore, \
-                 mock.patch.object(sb, "hermes_clear_backup"), \
                  mock.patch.object(sb, "hermes_apply", return_value=state), \
                  mock.patch.object(sb, "compose", side_effect=fake_compose), \
                  mock.patch.object(sb, "ensure_image_available"), \
@@ -994,6 +984,9 @@ class RemoteTailscaleTests(unittest.TestCase):
                      sb,
                      "wait_tailscale_ready",
                      side_effect=sb.ShelfBoxError("login failed"),
+                 ), \
+                 mock.patch.object(
+                     sb, "verify_runtime", return_value=[sb.Check("ok", True, "ok")]
                  ), \
                  mock.patch.object(sb, "remove_aux_volume"):
                 with self.assertRaises(sb.ShelfBoxError) as caught:
@@ -1005,12 +998,13 @@ class RemoteTailscaleTests(unittest.TestCase):
                     )
             self.assertIn("login failed", str(caught.exception))
             self.assertIn("previous configuration restored", str(caught.exception))
-            self.assertGreaterEqual(len(compose_calls), 2)
-            self.assertEqual(compose_calls[0][0][:2], ("down", "--remove-orphans"))
-            self.assertEqual(compose_calls[0][1], "caddy")
-            self.assertEqual(compose_calls[1][0][:2], ("down", "--remove-orphans"))
-            self.assertEqual(compose_calls[1][1], "tailscale")
-            restore.assert_called_once()
+            down_calls = [
+                call for call in compose_calls
+                if call[0][:2] == ("down", "--remove-orphans")
+            ]
+            self.assertGreaterEqual(len(down_calls), 2)
+            self.assertEqual(down_calls[0][1], "caddy")
+            self.assertEqual(down_calls[1][1], "tailscale")
             self.assertEqual(project.env_file.read_bytes(), old_env)
             self.assertEqual(caddyfile.read_text(encoding="utf-8"), "old caddy config\n")
             self.assertFalse((project.root / ".shelbox" / "tailscale").exists())
@@ -1043,11 +1037,9 @@ class RemoteTailscaleTests(unittest.TestCase):
             with mock.patch.object(sb, "_require_real_provider", return_value=state), \
                  mock.patch.object(sb, "check_tailscale_tun"), \
                  mock.patch.object(sb, "container_details", return_value={"running": True}), \
+                 mock.patch.object(sb, "project_volume_name", return_value="test-volume"), \
                  mock.patch.object(sb, "compose_volume_name", return_value=None), \
                  mock.patch.object(sb, "project_compose_name", return_value="project"), \
-                 mock.patch.object(sb, "hermes_backup"), \
-                 mock.patch.object(sb, "hermes_restore") as restore, \
-                 mock.patch.object(sb, "hermes_clear_backup"), \
                  mock.patch.object(sb, "hermes_apply", return_value=state), \
                  mock.patch.object(sb, "ensure_image_available"), \
                  mock.patch.object(sb, "write_tailscale_auth_key"), \
@@ -1055,7 +1047,10 @@ class RemoteTailscaleTests(unittest.TestCase):
                  mock.patch.object(
                      sb, "wait_tailscale_ready", side_effect=sb.ShelfBoxError("login failed")
                  ), \
-                 mock.patch.object(sb, "compose"), \
+                 mock.patch.object(sb, "compose", return_value=ok_proc()), \
+                 mock.patch.object(
+                     sb, "verify_runtime", return_value=[sb.Check("ok", True, "ok")]
+                 ), \
                  mock.patch.object(sb, "remove_aux_volume"), \
                  mock.patch.object(sb, "public_listener_problems", return_value=[]):
                 with self.assertRaises(sb.ShelfBoxError) as caught:
@@ -1067,12 +1062,16 @@ class RemoteTailscaleTests(unittest.TestCase):
                     )
             self.assertIn("login failed", str(caught.exception))
             self.assertIn("previous configuration restored", str(caught.exception))
-            restore.assert_called_once()
             self.assertEqual(project.env_file.read_bytes(), before)
             self.assertFalse((project.root / ".shelbox").exists())
 
 
 class RemoteLocalTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(sb, "probe_hermes_image")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_remote_local_removes_mode_keys_and_generated_files(self):
         with tempfile.TemporaryDirectory() as tmp_name:
             project = make_project(
@@ -1090,12 +1089,10 @@ class RemoteLocalTests(unittest.TestCase):
             (caddy_dir / "Caddyfile").write_text("x", encoding="utf-8")
             applied = []
             with mock.patch.object(sb, "container_details", return_value={"running": True}), \
-                 mock.patch.object(sb, "hermes_backup"), \
-                 mock.patch.object(sb, "hermes_restore"), \
-                 mock.patch.object(sb, "hermes_clear_backup"), \
                  mock.patch.object(
                      sb, "hermes_apply", side_effect=lambda proj, payload: applied.append(dict(payload)) or state_basic()
                  ), \
+                 mock.patch.object(sb, "project_volume_name", return_value="test-volume"), \
                  mock.patch.object(sb, "compose", return_value=ok_proc()) as compose_mock, \
                  mock.patch.object(sb, "start_service") as start, \
                  mock.patch.object(
@@ -1247,13 +1244,15 @@ class ListenerAndDoctorTests(unittest.TestCase):
     def test_hardening_problems_checks_active_remote_override(self):
         with tempfile.TemporaryDirectory() as tmp_name:
             project = make_project(
-                Path(tmp_name), "SHELBOX_REMOTE_MODE=caddy\n"
+                Path(tmp_name),
+                "SHELBOX_REMOTE_MODE=caddy\n"
+                "COMPOSE_FILE=compose.yaml:compose.caddy.yaml\n",
             )
             self.assertEqual(sb.hardening_problems(project), [])
             override = project.root / "compose.caddy.yaml"
             override.write_text(
                 override.read_text(encoding="utf-8").replace(
-                    "no-new-privileges:true", ""
+                    "no-new-privileges:true", "no-new-privileges:false"
                 ),
                 encoding="utf-8",
             )

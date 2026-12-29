@@ -2,7 +2,7 @@
 
 Shelfbox is a production-oriented Linux server product for running the official Hermes Agent Docker image as a single-owner, single-host deployment. It provides a terminal CLI, the official Hermes Webapp, verified releases, and host-side backup, update, and recovery workflows.
 
-Shelfbox is not a desktop app, a permanent management console, or a multi-user platform. Hermes owns onboarding, model setup, profiles, agents, messaging, and application backups.
+Shelfbox is not a desktop app, a permanent management console, or a multi-user platform. Hermes owns onboarding, model setup, profiles, agents, messaging, and application backups. The official Webapp is on port `9120`; the deprecated `9119` dashboard is unsupported.
 
 ## What Shelfbox provides
 
@@ -39,7 +39,7 @@ cd "shelfbox-v<version>"
 ./install.sh
 ```
 
-Then open `http://127.0.0.1:9120`, sign in, and complete model and agent setup in the Hermes Webapp. See [docs/installation.md](docs/installation.md) and [docs/first-run.md](docs/first-run.md).
+Then open `http://127.0.0.1:9120`, sign in, and complete model and agent setup in the Hermes Webapp. Use `./install.sh --browser` if you prefer a one-time loopback browser page for the initial Webapp credentials. See [docs/installation.md](docs/installation.md) and [docs/first-run.md](docs/first-run.md).
 
 Source checkouts are for development and contribution. The supported production install path starts from a verified release archive.
 
@@ -60,8 +60,9 @@ Run commands from the Shelfbox directory:
 
 | Command | Purpose |
 | --- | --- |
-| `./shelfbox status` | Show Shelfbox version, Hermes image pin, container, Webapp, provider, remote mode, volume, and latest backup. |
-| `./shelfbox doctor [--quiet]` | Check support-matrix versions, hardening, exposure, auth, remote files, backups, and disk. |
+| `./shelfbox status [--json]` | Show Shelfbox version, Hermes image pin, container, Webapp listener/auth gate, provider, remote mode, volume, and latest backup age. |
+| `./shelfbox doctor [--quiet] [--json]` | Check support-matrix versions, resolved-Compose hardening, exposure, auth, remote files, backups, and disk. |
+| `./shelfbox diagnostics [--logs]` | Write a local owner-only redacted support archive; logs require explicit opt-in. |
 | `./shelfbox logs [-f] [--tail N]` | Read Hermes container logs. |
 | `./shelfbox start` / `stop` / `restart` | Control the service and verify health. |
 | `./shelfbox provider show` | Show the configured auth provider without secrets. |
@@ -70,9 +71,10 @@ Run commands from the Shelfbox directory:
 | `./shelfbox backup` | Stop, archive `/opt/data`, verify, restart, and prune old regular backups. |
 | `./shelfbox restore <archive>` | Validate and restore a backup with safety copy and rollback on failure. |
 | `./shelfbox update --check` / `--latest` / `--apply <ref>` | Check, apply, or resolve a digest-pinned Hermes image update. |
+| `./shelfbox release upgrade <archive>` | Upgrade Shelfbox from a verified release archive without changing the Hermes image pin or user data. |
 | `./shelfbox uninstall [--purge] [--yes]` | Remove runtime; keep data and backups unless purged. |
 
-`./shelfbox update` updates the Hermes image, never the Shelfbox release. See [docs/upgrades.md](docs/upgrades.md).
+`./shelfbox update` updates the Hermes image, never the Shelfbox release. `./shelfbox release upgrade` upgrades Shelfbox separately. See [docs/upgrades.md](docs/upgrades.md).
 
 ## Security model
 
@@ -109,10 +111,11 @@ Unit tests do not require Docker:
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 ```
 
-Docker smoke tests cover fresh install, lifecycle, auth enforcement, backups, restore, update checks, failed-update safety, provider switching, and optional Caddy remote access:
+Docker smoke tests cover fresh install, lifecycle, auth enforcement, backups, restore, update checks, failed-update safety, provider switching, and optional Caddy remote access. The separate upgrade smoke starts a pinned `v1.0.8` data volume and upgrades it to `v1.1.2`:
 
 ```bash
 SHELFBOX_SMOKE_REMOTE=1 tests/smoke.sh
+tests/upgrade-smoke.sh
 ```
 
 Compatibility checks exercise the public Hermes commands Shelfbox depends on:

@@ -30,7 +30,10 @@ Shelfbox does not provide model setup, agents, profiles, messaging channels, plu
 | Class | Paths | Ownership and rules |
 | --- | --- | --- |
 | Release-managed | `shelfbox`, `install.sh`, `compose*.yaml`, `.env.example`, `VERSION`, release metadata, `LICENSE`, `CHANGELOG.md`, `SECURITY.md`, `README.md`, `docs/` | Replaced only by verified Shelfbox releases. Do not edit for local configuration. |
-| Generated | `.shelbox/` | Owner-only generated Caddy/Tailscale configuration and state. Recreated or updated by remote commands. |
+| Generated | `.shelbox/` | Owner-only generated Caddy/Tailscale configuration, transaction recovery files, and state. Recreated or updated by lifecycle and remote commands. |
+| Runtime lock | `.shelfbox.lock` | Owner-only non-blocking OS file lock per project. The OS releases it automatically when the process exits or crashes; it is not a PID file. |
+| Release baseline | `.shelfbox-release.json` | Owner-only installed managed-file hashes used to refuse ambiguous local modifications before a Shelfbox release upgrade. |
+| Diagnostics | `diagnostics/` | Owner-only local support archives. Excluded from version control and never uploaded automatically. |
 | User-owned | `.env`, `backups/`, Hermes data volume, user-added files | Never overwritten by a Shelfbox release upgrade. Keep private copies of `.env` for disaster recovery. |
 | Hermes-owned | Contents of the `/opt/data` volume | `.env`, `config.yaml`, sessions, memories, skills, plugins, logs, credentials, and registration files. Shelfbox changes only the fields it owns through public interfaces. |
 

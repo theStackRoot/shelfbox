@@ -15,17 +15,26 @@ All notable changes to Shelfbox are documented in this file. The format follows 
 - Tag-driven release workflow with build provenance attestation.
 - Product documentation: installation, first run, daily operations, upgrades, backup and recovery, remote access, troubleshooting, support matrix, product contract, and release checklist.
 - Security policy and private vulnerability reporting process.
+- Single lifecycle owner with a thin `install.sh` delegating to the Python CLI and one helper resolving effective `COMPOSE_FILE` profiles.
+- Owner-only non-blocking per-project mutation lock, transactional state snapshots, verified rollback, retained recovery artifacts, and truthful incomplete-rollback reporting.
+- Public-Hermes-only configuration changes (`config get/set/unset`, `webapp password --username ... --password-stdin`, `webapp register --public-url`), atomic `0600` volume `.env` writes, and stale auth env override cleanup.
+- Resolved-Compose hardening, Webapp/auth-gate checks, bounded trusted-proxy checks, archive staging/manifest validation, and fail-closed exit `78` listener diagnosis.
+- Optional one-time loopback browser handoff for first-run credentials with token, Origin, CSRF, timeout, and no-management-action boundaries.
+- Semantic-version Hermes update selection, platform manifest and image identity verification, public-command image probes, pre-update snapshots, migration rollback warnings, and upgrade smoke coverage.
+- Verified Shelfbox release upgrade command with managed-file modification checks, atomic replacement, reconciliation, and rollback preserving `.env`, data volume, and Hermes pin.
+- Machine-readable `status --json` and `doctor --json` (schema v1), local redacted diagnostics bundles with opt-in logs, and secret redaction on error/diagnostic output.
+- Support documentation for diagnostics, release verification/rollback, scheduler recipes, single-owner OIDC guidance, and recovery runbooks.
 
 ### Changed
 
 - Product naming standardized as Shelfbox in user-facing CLI, installer, documentation, and error messages.
 - Removed internal project phase labels and pre-release naming from user-facing documentation and installer help.
-- `.env.example` documents the deployment state version and keeps the existing digest-pinned Hermes `v1.0.8` default.
-- `backups/`, `.shelbox/`, `dist/`, and runtime files remain ignored by git.
+- `.env.example` documents the deployment state version and uses the tested digest-pinned Hermes `v1.1.2` default.
+- `backups/`, `.shelbox/`, diagnostics output, runtime lock/manifest files, and `dist/` remain ignored by git.
 
 ### Notes
 
-- The default Hermes image pin remains `v1.0.8` in this release; compatibility tests also exercise `v1.1.2`. Pin changes remain explicit and host-side.
+- New installs default to the tested stable Hermes `v1.1.2` digest; existing installations remain on their pins until explicitly updated. Compatibility tests exercise both `v1.0.8` and `v1.1.2`.
 - Shelfbox image updates remain separate from Shelfbox release installation.
 
 [0.1.0]: https://github.com/theStackRoot/shelfbox/releases/tag/v0.1.0

@@ -7,7 +7,10 @@
 *.log
 .DS_Store
 backups/
+diagnostics/
 .shelbox/
+.shelfbox.lock
+.shelfbox-release.json
 dist/
 __pycache__/
 *.pyc

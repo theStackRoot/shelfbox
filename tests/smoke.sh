@@ -170,6 +170,7 @@ if ! (cd "$RUN_DIR" && printf '%s\n' "$TEST_PASSWORD" | ./install.sh \
 fi
 grep -Fq 'Shelfbox is ready.' "$LOG_DIR/install-fresh.log" || fail "Installer did not report readiness."
 assert_eq "$(stat -c '%a' "$RUN_DIR/.env")" "600" ".env mode is not 0600"
+assert_eq "$(stat -c '%a' "$RUN_DIR/.shelfbox-release.json")" "600" ".shelfbox-release.json mode is not 0600"
 pass "Fresh install completed"
 
 CID=$(dc ps -q hermes | head -n 1)
@@ -229,7 +230,51 @@ fi
 grep -Fq '[PASS] container hardening' "$LOG_DIR/cli-doctor-fresh.log" || fail "doctor did not confirm container hardening."
 grep -Fq '[PASS] gateway container' "$LOG_DIR/cli-doctor-fresh.log" || fail "doctor did not confirm container."
 grep -Fq '0 failed' "$LOG_DIR/cli-doctor-fresh.log" || fail "doctor reported a failure after fresh install."
-pass "CLI status and doctor pass on fresh install"
+if ! (cd "$RUN_DIR" && ./shelfbox status --json) >"$LOG_DIR/cli-status-json.log" 2>&1; then
+  cat "$LOG_DIR/cli-status-json.log" >&2
+  fail "shelfbox status --json failed."
+fi
+python3 - "$LOG_DIR/cli-status-json.log" <<'PY'
+import json, sys
+payload = json.load(open(sys.argv[1]))
+assert payload.get("schema") == 1, payload
+assert payload.get("product") == "shelfbox", payload
+assert payload.get("image_pin"), payload
+assert payload.get("provider") == "basic", payload
+assert payload.get("webapp", {}).get("listener") == "ok", payload
+assert payload.get("webapp", {}).get("auth_gate") == "active", payload
+PY
+if ! (cd "$RUN_DIR" && ./shelfbox doctor --json) >"$LOG_DIR/cli-doctor-json.log" 2>&1; then
+  cat "$LOG_DIR/cli-doctor-json.log" >&2
+  fail "shelfbox doctor --json failed after fresh install."
+fi
+python3 - "$LOG_DIR/cli-doctor-json.log" <<'PY'
+import json, sys
+payload = json.load(open(sys.argv[1]))
+assert payload.get("schema") == 1, payload
+assert payload.get("ok") is True, payload
+assert payload.get("summary", {}).get("failed") == 0, payload
+PY
+if ! (cd "$RUN_DIR" && ./shelfbox diagnostics) >"$LOG_DIR/cli-diagnostics.log" 2>&1; then
+  cat "$LOG_DIR/cli-diagnostics.log" >&2
+  fail "shelfbox diagnostics failed."
+fi
+DIAG=$(ls -1 "$RUN_DIR"/diagnostics/shelfbox-diagnostics-*.tar.gz | tail -n 1 || true)
+assert_not_empty "$DIAG" "Diagnostics archive was not created."
+assert_eq "$(stat -c '%a' "$RUN_DIR/diagnostics")" "700" "Diagnostics directory mode is not 0700."
+assert_eq "$(stat -c '%a' "$DIAG")" "600" "Diagnostics archive mode is not 0600."
+tar -tzf "$DIAG" >"$LOG_DIR/diagnostics-members.txt"
+grep -Fq 'manifest.json' "$LOG_DIR/diagnostics-members.txt" || fail "Diagnostics archive has no manifest."
+grep -Fq 'compose.sanitized.json' "$LOG_DIR/diagnostics-members.txt" || fail "Diagnostics archive has no sanitized Compose output."
+if grep -Eq '(^|/)(\.env|backups|\.shelbox|tls|registration\.json)' "$LOG_DIR/diagnostics-members.txt"; then
+  fail "Diagnostics archive includes a private file path."
+fi
+mkdir -p "$CURL_TMP/diagnostics"
+tar -xzf "$DIAG" -C "$CURL_TMP/diagnostics"
+if secret_in_tree "$CURL_TMP/diagnostics" "$TEST_PASSWORD"; then
+  fail "Plaintext password found in diagnostics archive."
+fi
+pass "CLI status/doctor JSON and redacted diagnostics pass on fresh install"
 
 if ! (cd "$RUN_DIR" && ./shelfbox stop) >"$LOG_DIR/cli-stop.log" 2>&1; then
   cat "$LOG_DIR/cli-stop.log" >&2
@@ -262,6 +307,11 @@ assert_eq "$(stat -c '%a' "$RUN_DIR/backups")" "700" "Backups directory mode is 
 assert_eq "$(stat -c '%a' "$ARCHIVE")" "600" "Backup archive mode is not 0600."
 assert_eq "$(stat -c '%a' "$ARCHIVE.sha256")" "600" "Backup checksum mode is not 0600."
 grep -Fq 'service restarted after the backup' "$LOG_DIR/cli-backup.log" || fail "Backup did not restart the service."
+if ! (cd "$RUN_DIR" && ./shelfbox status) >"$LOG_DIR/cli-status-backup.log" 2>&1; then
+  cat "$LOG_DIR/cli-status-backup.log" >&2
+  fail "shelfbox status failed after backup."
+fi
+grep -Fq 'backup age  :' "$LOG_DIR/cli-status-backup.log" || fail "status did not show backup age."
 
 dc exec -T hermes rm -f /opt/data/smoke-marker.txt
 if ! (cd "$RUN_DIR" && ./shelfbox restore "$ARCHIVE") >"$LOG_DIR/cli-restore.log" 2>&1; then

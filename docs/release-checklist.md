@@ -40,8 +40,9 @@ Validate the packaged release, not only the source checkout:
 - [ ] Perform a clean install on Linux `amd64` and `arm64`; reach Webapp `9120`, sign in, verify auth rejection.
 - [ ] Test upgrade from the previous release without changing `.env`, credentials, provider, remote settings, backups, or data volume.
 - [ ] Test `./shelfbox backup`, restore, and new-host recovery steps; verify only one gateway mounts the volume.
+- [ ] Test `./shelfbox release upgrade` with a verified release archive, local-modification refusal, and rollback; verify `.env`, backups, remote state, data volume, and Hermes pin are preserved.
 - [ ] Test Caddy and Tailscale remote profiles where available; verify bounded proxies and no Funnel/public Hermes ports.
-- [ ] Check diagnostics/output for secret leakage on failure paths.
+- [ ] Check `status --json`, `doctor --json`, and `diagnostics` output for redaction, schema stability, and secret leakage on failure paths.
 - [ ] Confirm docs links resolve and installation commands use the actual artifact names.
 
 ## Publish

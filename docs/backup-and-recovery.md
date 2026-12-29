@@ -34,7 +34,7 @@ Keep a secure copy of `.env` and any files required to recreate remote profiles.
 ./shelfbox restore backups/shelfbox-backup-<timestamp>.tar.gz
 ```
 
-Restore validates the checksum and archive structure, takes a pre-restore safety copy, stops Hermes, loads the archive into the volume, restarts, and verifies health. On failure it attempts to put the previous data back. Never restore while another gateway is using the volume.
+Restore copies the archive and checksum into a private staging directory, validates the checksum, every manifest field and type, archive members and links, and extracts that same staged copy. No live volume contents change until all validation succeeds. It takes a pre-restore safety copy, stops Hermes, loads the archive into the volume, starts the effective stack, and verifies health and authentication. On failure it stops the new stack, restores the captured configuration and the pre-restore volume data, restarts the previous stack in its previous mode, and verifies it. If rollback is incomplete, it keeps the safety archive and the private `.shelbox/transactions/` recovery directory, prints their paths, and reports the failed checks. Never restore while another gateway is using the volume.
 
 `.shelbox/` and remote containers are not restored automatically. Re-run the appropriate `./shelfbox remote ...` command after a new-host restore. The Webapp registration file inside the Hermes data volume is restored with the volume.
 
@@ -45,6 +45,7 @@ Restore validates the checksum and archive structure, takes a pre-restore safety
 3. Stop the fresh service with `./shelfbox stop`. Review the new `.env` using the old file as reference:
    - Set `HERMES_WEBAPP_PORT` and other host-specific values for the new host.
    - If the old deployment used a different Hermes image pin, set `HERMES_IMAGE` to that exact tag-and-digest pin and run `docker compose pull hermes` before restoring.
+   - Set `SHELBOX_PROVIDER` to the provider recorded in the old `.env` so restore verifies the restored auth gate against the expected provider.
    - Keep `SHELBOX_REMOTE_MODE=local` with no remote `COMPOSE_FILE` until the restore and provider checks pass.
 4. Run `./shelfbox restore <archive>` and let it start and verify the service.
 5. Verify `./shelfbox status` and `./shelfbox doctor`.
@@ -65,7 +66,30 @@ Schedule backups from your own user account; Shelfbox installs no timer or root 
 17 4 * * * cd /home/you/shelfbox && ./shelfbox backup >> /home/you/.local/state/shelfbox-backup.log 2>&1
 ```
 
-Do not overlap backups with manual updates or remote profile changes. A user-level systemd timer or another scheduler works equally well as long as it runs as the deployment owner and preserves exit status.
+Example user-level systemd units (install under `~/.config/systemd/user/`, then `systemctl --user enable --now shelfbox-backup.timer`):
+
+```ini
+# shelfbox-backup.service
+[Unit]
+Description=Shelfbox stopped-volume backup
+[Service]
+Type=oneshot
+WorkingDirectory=/home/you/shelfbox
+ExecStart=/home/you/shelfbox/shelfbox backup
+```
+
+```ini
+# shelfbox-backup.timer
+[Unit]
+Description=Run Shelfbox backup daily
+[Timer]
+OnCalendar=*-*-* 04:17:00
+Persistent=true
+[Install]
+WantedBy=timers.target
+```
+
+Scheduled runs inherit the mutation lock and fail cleanly with a non-zero exit status when another operation is active or backup verification fails. Do not overlap backups with manual updates or remote profile changes, and do not run a second gateway container against the `/opt/data` volume during backup or recovery. Hermes's WAL-safe `hermes backup` inside the container is a complementary app-level tool, not host disaster recovery; the stopped-volume archive remains authoritative. `./shelfbox status` shows latest backup age and `./shelfbox doctor` warns when no recent regular backup exists and fails on a stale backup.
 
 ## Encryption and offsite copies
 

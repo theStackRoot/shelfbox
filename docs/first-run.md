@@ -2,6 +2,8 @@
 
 After `./install.sh` finishes, Shelfbox prints the loopback Webapp URL, normally `http://127.0.0.1:9120`.
 
+On first install, terminal setup prompts for the initial Webapp username and hidden password. To set those first credentials through a temporary local browser page instead, run `./install.sh --browser`. The one-time page binds only `127.0.0.1` on an ephemeral port, requires its one-time token plus Origin and CSRF checks, closes on completion or timeout, and redirects to the official Webapp after saving credentials. It performs no management actions and is not a dashboard. Terminal setup remains the default and works as the fallback.
+
 ## Sign in to the Webapp
 
 1. Open `http://127.0.0.1:9120` in a browser on the host, or use an SSH tunnel from your workstation.

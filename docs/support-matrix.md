@@ -46,7 +46,7 @@ For remote profiles, the container listens on `webapp.host: 0.0.0.0` and Hermes 
 
 Shelfbox runs the official `nousresearch/hermes-agent` image pinned as `vX.Y.Z@sha256:...`. The current default pin is the release recorded in `.env.example` and `compose.yaml`. Existing installations keep their own pin until an explicit update.
 
-The compatibility CI job exercises the public Hermes command contract against both the current default pin `v1.0.8` and the current upstream stable release `v1.1.2`:
+The compatibility CI job exercises the public Hermes command contract against both the previous supported pin `v1.0.8` and the current default pin `v1.1.2`:
 
 - `hermes --version`
 - `hermes webapp --help`, `hermes webapp password`, `hermes webapp register`

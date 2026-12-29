@@ -19,7 +19,7 @@ printf '%s\n' "$OIDC_CLIENT_SECRET" | ./shelfbox provider set self-hosted \
 
 Use `--public-client` for a public PKCE client with no secret. The issuer must use HTTPS except for loopback test issuers. The callback URL is `$SHELBOX_PUBLIC_URL/auth/callback` when a remote profile is active. The optional client secret is read from standard input and stored only in the Hermes volume's `/opt/data/.env` with mode `0600`; it is never stored in host `.env`, Compose output, command arguments, or logs.
 
-Self-hosted OIDC configuration lives under `dashboard.oauth` in Hermes configuration. Hermes enforces a single owner model: it may admit multiple accounts from the IdP. **Restrict the OIDC application in your identity provider to the owner account.** Shelfbox adds no per-user accounts and cannot isolate users.
+Self-hosted OIDC configuration is stored through public Hermes configuration commands under the documented `dashboard.oauth.self_hosted` keys (issuer, client ID, scopes, and optional clock-skew leeway). The client secret stays only in the Hermes volume `/opt/data/.env` as `HERMES_DASHBOARD_OIDC_CLIENT_SECRET` with atomic `0600` writes. Switching providers removes stale auth environment overrides so no previous provider credential remains active. Hermes enforces a single owner model: it may admit multiple accounts from the IdP. **Restrict the OIDC application in your identity provider to the owner account.** Shelfbox adds no per-user accounts and cannot isolate users.
 
 ### Nous Portal OAuth
 
@@ -35,7 +35,7 @@ Then register and select the Webapp client:
 ./shelfbox provider set nous --public-url https://hermes.example.com
 ```
 
-This uses the public `hermes webapp register --public-url ...` command. Registration is stored owner-only inside the volume under `webapp/sign-in-registration.json`. Registration requires an authenticated Nous Portal session; failure rolls back provider changes. Nous Portal OAuth is the official recommended provider for remote access.
+This uses the public `hermes webapp register --public-url ...` command. Shelfbox reads the documented owner-only `webapp/sign-in-registration.json` registration file and does not duplicate Portal client fields into `config.yaml` or set `HERMES_DASHBOARD_OAUTH_CLIENT_ID`. Registration requires an authenticated Nous Portal session; failure rolls back provider changes. Nous Portal OAuth is the official recommended provider for remote access.
 
 ## Local access with SSH
 

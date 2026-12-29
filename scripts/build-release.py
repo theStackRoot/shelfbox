@@ -405,12 +405,15 @@ def build_release(root: Path, output: Path, *, run_tests: bool = True) -> dict[s
     pins = collect_image_pins(root)
     release_notes = extract_changelog_notes(root, version)
     commit = git_output(root, "rev-parse", "HEAD")
-    metadata = release_metadata(version, tag, commit, epoch, pins)
-    sbom = build_sbom(version, pins, epoch)
 
     files: dict[str, bytes] = {}
     for relative, path in archive_files(root):
         files[relative] = path.read_bytes()
+    metadata = release_metadata(version, tag, commit, epoch, pins)
+    metadata["files"] = {
+        name: sha256_bytes(data) for name, data in sorted(files.items())
+    }
+    sbom = build_sbom(version, pins, epoch)
     files["RELEASE.json"] = (
         json.dumps(metadata, indent=2, sort_keys=True) + "\n"
     ).encode("utf-8")
