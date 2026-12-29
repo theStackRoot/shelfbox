@@ -556,6 +556,7 @@ class ReleaseBuilderTests(unittest.TestCase):
             self.assertIn("must be tag and digest pinned", str(caught.exception))
 
 
+@unittest.skipUnless(shutil.which("docker"), "requires Docker CLI for Compose resolution")
 class RollbackReportingTests(unittest.TestCase):
     def test_failed_update_rollback_reports_incomplete_rollback_and_keeps_archive(self):
         with tempfile.TemporaryDirectory() as tmp_name:

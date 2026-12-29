@@ -10,6 +10,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -202,6 +203,7 @@ class JsonOutputTests(unittest.TestCase):
             self.assertTrue(first.endswith("\n") or first.endswith("}"))
 
 
+@unittest.skipUnless(shutil.which("docker"), "requires Docker CLI for Compose resolution")
 class DiagnosticsBundleTests(unittest.TestCase):
     def test_default_bundle_is_private_redacted_and_excludes_secrets_and_logs(self):
         with tempfile.TemporaryDirectory() as tmp_name:

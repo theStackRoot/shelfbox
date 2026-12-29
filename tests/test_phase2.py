@@ -356,6 +356,7 @@ class RenderAndEnvTests(unittest.TestCase):
         self.assertNotIn("privileged: true", tailscale)
 
 
+@unittest.skipUnless(shutil.which("docker"), "requires Docker CLI for Compose resolution")
 class ProviderConfigTests(unittest.TestCase):
     def setUp(self):
         patcher = mock.patch.object(sb, "probe_hermes_image")
@@ -552,6 +553,7 @@ class HelperHardeningTests(unittest.TestCase):
             self.assertNotIn("--network", online_cmd)
 
 
+@unittest.skipUnless(shutil.which("docker"), "requires Docker CLI for Compose resolution")
 class RemoteCaddyTests(unittest.TestCase):
     def setUp(self):
         patcher = mock.patch.object(sb, "host_route_subnets", return_value=[])
@@ -859,6 +861,7 @@ class RemoteCaddyTests(unittest.TestCase):
             self.assertFalse((project.root / ".shelbox").exists())
 
 
+@unittest.skipUnless(shutil.which("docker"), "requires Docker CLI for Compose resolution")
 class RemoteTailscaleTests(unittest.TestCase):
     def setUp(self):
         patcher = mock.patch.object(sb, "host_route_subnets", return_value=[])
@@ -1066,6 +1069,7 @@ class RemoteTailscaleTests(unittest.TestCase):
             self.assertFalse((project.root / ".shelbox").exists())
 
 
+@unittest.skipUnless(shutil.which("docker"), "requires Docker CLI for Compose resolution")
 class RemoteLocalTests(unittest.TestCase):
     def setUp(self):
         patcher = mock.patch.object(sb, "probe_hermes_image")
@@ -1111,6 +1115,7 @@ class RemoteLocalTests(unittest.TestCase):
             compose_mock.assert_called()
 
 
+@unittest.skipUnless(shutil.which("docker"), "requires Docker CLI for Compose resolution")
 class ListenerAndDoctorTests(unittest.TestCase):
     def test_proc_listener_parser_catches_public_9120_and_8642(self):
         header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"

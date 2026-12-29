@@ -119,7 +119,7 @@ Read [docs/product-contract.md](docs/product-contract.md), [docs/remote-access.m
 
 ## Development
 
-Unit tests do not require Docker:
+Unit tests run without Docker; tests that resolve Compose files locally skip when the Docker CLI is unavailable:
 
 ```bash
 python3 -m unittest discover -s tests -p 'test_*.py' -v

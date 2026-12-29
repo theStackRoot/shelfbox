@@ -208,6 +208,7 @@ class UpdateSelectionAndIdentityTests(unittest.TestCase):
         self.assertNotIn(OLD_REF, env_text)
 
 
+@unittest.skipUnless(shutil.which("docker"), "requires Docker CLI for Compose resolution")
 class ReleaseUpgradeTests(unittest.TestCase):
     def _old_project(self, root: Path) -> sb.Project:
         project = make_project(root)

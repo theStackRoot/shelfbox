@@ -17,6 +17,7 @@ All notable changes to Shelfbox are documented in this file. The format follows 
 - Pre-update and pre-restore safety archives keep the newest three per kind instead of accumulating without bound.
 - `doctor` validates the latest backup checksum sidecar format; full digest verification remains part of restore.
 - Release upgrade metadata must hash every managed archive file and rejects missing or extra hashes.
+- Unit tests that need the Docker Compose CLI skip cleanly when Docker is unavailable, allowing the macOS platform-independent unit suite to run in CI.
 - CI can be run manually with `workflow_dispatch`; added actionlint workflow, Dependabot for GitHub Actions, and a pull-request checklist.
 
 ## [0.1.0] - 2026-12-29

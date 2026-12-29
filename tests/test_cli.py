@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import tarfile
@@ -228,6 +229,7 @@ class RefAndUpdateSelectionTests(unittest.TestCase):
             self.assertEqual(project.env_file.read_bytes(), env_before)
 
 
+@unittest.skipUnless(shutil.which("docker"), "requires Docker CLI for Compose resolution")
 class EnvAndHardeningTests(unittest.TestCase):
     def test_write_env_value_preserves_lines_and_mode(self):
         with tempfile.TemporaryDirectory() as tmp_name:
@@ -415,6 +417,7 @@ class UninstallFailureTests(unittest.TestCase):
             self.assertTrue((project.backups_dir / "shelfbox-backup-test.tar.gz").is_file())
 
 
+@unittest.skipUnless(shutil.which("docker"), "requires Docker CLI for Compose resolution")
 class UpdateApplyAndRollbackTests(unittest.TestCase):
     def test_apply_update_writes_new_pin_after_health(self):
         with tempfile.TemporaryDirectory() as tmp_name:

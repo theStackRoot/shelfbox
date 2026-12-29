@@ -8,7 +8,7 @@ Shelfbox preflight checks the host before creating files, containers, volumes, o
 | --- | --- | --- |
 | Operating system | Linux server; macOS with Docker Desktop | Local loopback operation is supported on both. Remote Caddy/Tailscale profiles are supported on Linux hosts; Tailscale needs Linux `/dev/net/tun`. Other operating systems are rejected. |
 | CPU architecture | `amd64`, `arm64` | Other architectures are rejected. |
-| Tested distribution | Ubuntu 24.04 LTS (`amd64`, `arm64`) | CI runs unit, release, compatibility, and Docker smoke checks on Linux runners; macOS scripts and unit tests run in CI. |
+| Tested distribution | Ubuntu 24.04 LTS (`amd64`, `arm64`) | CI runs unit, release, compatibility, and Docker smoke checks on Linux runners; macOS runs syntax, bootstrap, macOS preflight, and platform-independent unit tests in CI (Docker Compose CLI resolution tests skip without Docker CLI). |
 | Docker Engine | `24.0.0` or newer | Must be reachable by the installing user. |
 | Docker Compose plugin | `2.21.0` or newer (`docker compose`) | The standalone `docker-compose` v1 command is unsupported. |
 | Python | `3.10` or newer (`python3`) | Required for `get.sh`, `./shelfbox`, and tests. |
