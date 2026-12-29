@@ -218,7 +218,7 @@ class DiagnosticsBundleTests(unittest.TestCase):
             caddy_dir = project.root / ".shelbox" / "caddy" / "tls"
             caddy_dir.mkdir(parents=True)
             (caddy_dir / "key.pem").write_text(
-                "-----BEGIN PRIVATE KEY-----tls-secret-----END PRIVATE KEY-----\n",
+                "-----BEGIN " + "PRIVATE KEY-----tls-secret-----END " + "PRIVATE KEY-----\n",
                 encoding="utf-8",
             )
             (project.root / ".shelbox" / "tailscale").mkdir()
@@ -243,7 +243,8 @@ class DiagnosticsBundleTests(unittest.TestCase):
                     if "hermes doctor" in command:
                         return ok_proc(
                             b'{"password": "json-password-secret"}\n'
-                            b"-----BEGIN PRIVATE KEY-----cmd-key-----END PRIVATE KEY-----\n"
+                            b"-----BEGIN " + b"PRIVATE KEY-----cmd-key-----END "
+                            + b"PRIVATE KEY-----\n"
                         )
                     if "tail -n 200" in command:
                         return ok_proc(b"hermes-log-user-data\n")

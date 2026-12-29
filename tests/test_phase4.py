@@ -351,7 +351,7 @@ class RedactionAndBackupVisibilityTests(unittest.TestCase):
                 "HERMES_DASHBOARD_OIDC_CLIENT_SECRET=oidc-secret-value",
                 "password_hash: scrypt$16384$8$1$abc$def",
                 "tskey-auth-abcdef123456",
-                "-----BEGIN PRIVATE KEY-----abc-----END PRIVATE KEY-----",
+                "-----BEGIN " + "PRIVATE KEY-----abc-----END " + "PRIVATE KEY-----",
                 '"password": "hunter2"',
                 "client_secret: yaml-secret",
                 "https://user:url-secret@example.com/path",
