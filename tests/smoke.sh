@@ -77,6 +77,7 @@ prepare_run() {
   cp "$PROJECT_ROOT/compose.yaml" "$dir/compose.yaml"
   cp "$PROJECT_ROOT/compose.caddy.yaml" "$dir/compose.caddy.yaml"
   cp "$PROJECT_ROOT/compose.tailscale.yaml" "$dir/compose.tailscale.yaml"
+  cp "$PROJECT_ROOT/VERSION" "$dir/VERSION"
   cp "$PROJECT_ROOT/install.sh" "$dir/install.sh"
   cp "$PROJECT_ROOT/shelfbox" "$dir/shelfbox"
   chmod +x "$dir/install.sh" "$dir/shelfbox"
@@ -206,12 +207,18 @@ code=$(curl -sS --max-time 10 -o "$LOG_DIR/me.json" -w '%{http_code}' -b "$CURL_
 assert_eq "$code" "200" "Authenticated session check did not return 200."
 pass "Webapp health, auth gate, rejection, and sign-in verified"
 
-# --- Phase 1: CLI status, doctor, backup, restore --------------------------
+# --- CLI status, doctor, backup, restore -----------------------------------
+
+if ! (cd "$RUN_DIR" && ./shelfbox --version) >"$LOG_DIR/cli-version.log" 2>&1; then
+  fail "shelfbox --version failed."
+fi
+grep -Eq '^Shelfbox [0-9]+\.[0-9]+\.[0-9]+$' "$LOG_DIR/cli-version.log" || fail "shelfbox --version output is invalid."
 
 if ! (cd "$RUN_DIR" && ./shelfbox status) >"$LOG_DIR/cli-status.log" 2>&1; then
   cat "$LOG_DIR/cli-status.log" >&2
   fail "shelfbox status failed."
 fi
+grep -Fq 'version     :' "$LOG_DIR/cli-status.log" || fail "status did not show the Shelfbox version."
 grep -Fq 'image pin' "$LOG_DIR/cli-status.log" || fail "status did not show the image pin."
 grep -Fq 'container   : running' "$LOG_DIR/cli-status.log" || fail "status did not show running container."
 
@@ -224,7 +231,27 @@ grep -Fq '[PASS] gateway container' "$LOG_DIR/cli-doctor-fresh.log" || fail "doc
 grep -Fq '0 failed' "$LOG_DIR/cli-doctor-fresh.log" || fail "doctor reported a failure after fresh install."
 pass "CLI status and doctor pass on fresh install"
 
-dc exec -T hermes sh -c 'printf "phase1-marker" > /opt/data/phase1-marker.txt'
+if ! (cd "$RUN_DIR" && ./shelfbox stop) >"$LOG_DIR/cli-stop.log" 2>&1; then
+  cat "$LOG_DIR/cli-stop.log" >&2
+  fail "shelfbox stop failed."
+fi
+assert_eq "$(dc ps -q hermes)" "" "shelfbox stop left the Hermes container running."
+if ! (cd "$RUN_DIR" && ./shelfbox start) >"$LOG_DIR/cli-start.log" 2>&1; then
+  cat "$LOG_DIR/cli-start.log" >&2
+  fail "shelfbox start failed."
+fi
+CID=$(dc ps -q hermes | head -n 1)
+assert_not_empty "$CID" "shelfbox start did not create a running container."
+assert_eq "$(docker inspect --format '{{.State.Status}}' "$CID")" "running" "Container is not running after shelfbox start."
+if ! (cd "$RUN_DIR" && ./shelfbox restart) >"$LOG_DIR/cli-restart.log" 2>&1; then
+  cat "$LOG_DIR/cli-restart.log" >&2
+  fail "shelfbox restart failed."
+fi
+code=$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "$BASE/api/health" || true)
+assert_eq "$code" "200" "Webapp health failed after shelfbox restart."
+pass "CLI stop, start, and restart preserve a healthy service"
+
+dc exec -T hermes sh -c 'printf "smoke-marker" > /opt/data/smoke-marker.txt'
 if ! (cd "$RUN_DIR" && ./shelfbox backup --note smoke) >"$LOG_DIR/cli-backup.log" 2>&1; then
   cat "$LOG_DIR/cli-backup.log" >&2
   fail "shelfbox backup failed."
@@ -236,13 +263,13 @@ assert_eq "$(stat -c '%a' "$ARCHIVE")" "600" "Backup archive mode is not 0600."
 assert_eq "$(stat -c '%a' "$ARCHIVE.sha256")" "600" "Backup checksum mode is not 0600."
 grep -Fq 'service restarted after the backup' "$LOG_DIR/cli-backup.log" || fail "Backup did not restart the service."
 
-dc exec -T hermes rm -f /opt/data/phase1-marker.txt
+dc exec -T hermes rm -f /opt/data/smoke-marker.txt
 if ! (cd "$RUN_DIR" && ./shelfbox restore "$ARCHIVE") >"$LOG_DIR/cli-restore.log" 2>&1; then
   cat "$LOG_DIR/cli-restore.log" >&2
   fail "shelfbox restore failed."
 fi
-MARKER=$(dc exec -T hermes cat /opt/data/phase1-marker.txt | tr -d '\r\n')
-assert_eq "$MARKER" "phase1-marker" "Restore did not bring the marker file back."
+MARKER=$(dc exec -T hermes cat /opt/data/smoke-marker.txt | tr -d '\r\n')
+assert_eq "$MARKER" "smoke-marker" "Restore did not bring the marker file back."
 code=$(curl -sS --max-time 10 -o "$LOG_DIR/cli-restore-health.json" -w '%{http_code}' "$BASE/api/health" || true)
 assert_eq "$code" "200" "Webapp health failed after restore."
 code=$(login_request "$TEST_PASSWORD" "$CURL_TMP/cookies-restore.txt" "$LOG_DIR/cli-restore-login.json" "$BASE")
@@ -268,7 +295,24 @@ if ! (cd "$RUN_DIR" && ./shelfbox update --check --ref "$CURRENT_REF") >"$LOG_DI
   fail "shelfbox update --check failed."
 fi
 grep -Fq 'State       : current' "$LOG_DIR/cli-update-check.log" || fail "update --check did not report current pinned ref."
-pass "CLI update check is read-only and reports current pin"
+if ! (cd "$RUN_DIR" && ./shelfbox update --apply "$CURRENT_REF") >"$LOG_DIR/cli-update-current.log" 2>&1; then
+  cat "$LOG_DIR/cli-update-current.log" >&2
+  fail "shelfbox update --apply failed for the current pin."
+fi
+grep -Fq "Already pinned to $CURRENT_REF" "$LOG_DIR/cli-update-current.log" || fail "update --apply did not report the current pin as already applied."
+cp "$RUN_DIR/.env" "$CURL_TMP/env-before-update"
+if (cd "$RUN_DIR" && ./shelfbox update --apply "nousresearch/hermes-agent:v1.0.8") >"$LOG_DIR/cli-update-fail.log" 2>&1; then
+  fail "shelfbox update accepted an unpinned image ref."
+fi
+grep -Fqi 'digest' "$LOG_DIR/cli-update-fail.log" || fail "failed update error did not require a digest pin."
+cmp -s "$RUN_DIR/.env" "$CURL_TMP/env-before-update" || fail "Failed update changed .env."
+MARKER=$(dc exec -T hermes cat /opt/data/smoke-marker.txt | tr -d '\r\n')
+assert_eq "$MARKER" "smoke-marker" "Failed update changed Hermes data."
+CID=$(dc ps -q hermes | head -n 1)
+assert_eq "$(docker inspect --format '{{.State.Status}}' "$CID")" "running" "Failed update left the previous container stopped."
+code=$(curl -sS --max-time 10 -o /dev/null -w '%{http_code}' "$BASE/api/health" || true)
+assert_eq "$code" "200" "Failed update left the previous service unhealthy."
+pass "CLI update check and failed-update path preserve pin, data, and service"
 
 # Restore recreates the container, so refresh the ID before the next checks.
 CID=$(dc ps -q hermes | head -n 1)
@@ -360,7 +404,7 @@ assert_eq "$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/op
 assert_eq "$(dc exec -T hermes stat -c '%a %U:%G' /opt/data/logs)" "700 hermes:hermes" "Logs directory permissions changed after partial repair."
 pass "Partial configuration repair preserves credentials, session, and data volume"
 
-# --- Phase 2: provider switching, secret non-leakage, optional remote ----
+# --- Provider switching, secret non-leakage, optional remote --------------
 
 OIDC_SECRET="OidcSmokeSecret-${RUN_ID}!"
 if ! (cd "$RUN_DIR" && printf '%s\n' "$OIDC_SECRET" | ./shelfbox provider set self-hosted \
@@ -426,73 +470,63 @@ fi
 pass "Basic provider restored, OIDC secret cleared, existing password preserved"
 
 if [ "${SHELFBOX_SMOKE_REMOTE:-0}" = "1" ]; then
-  if python3 - <<'PY'
-import ipaddress
-from pathlib import Path
-busy = set()
-for name in ("/proc/net/tcp", "/proc/net/tcp6"):
-    try:
-        lines = Path(name).read_text().splitlines()[1:]
-    except OSError:
-        continue
-    for line in lines:
-        parts = line.split()
-        if len(parts) < 4 or parts[3] != "0A":
-            continue
-        port = int(parts[1].split(":")[1], 16)
-        if port in (80, 443):
-            busy.add(port)
-raise SystemExit(1 if busy else 0)
-PY
-  then
-    if ! (cd "$RUN_DIR" && ./shelfbox provider set self-hosted \
-          --issuer https://idp.example.invalid/realms/hermes --client-id smoke-client) \
-          >"$LOG_DIR/provider-remote.log" 2>&1; then
-      cat "$LOG_DIR/provider-remote.log" >&2
-      fail "Could not configure provider for remote smoke test."
-    fi
-    if ! (cd "$RUN_DIR" && ./shelfbox remote caddy --domain shelfbox.test --tls internal) \
-          >"$LOG_DIR/remote-caddy.log" 2>&1; then
-      cat "$LOG_DIR/remote-caddy.log" >&2
-      fail "remote caddy setup failed."
-    fi
-    code=$(curl -ksS --max-time 10 --resolve shelfbox.test:443:127.0.0.1 \
-      -o "$LOG_DIR/caddy-health.json" -w '%{http_code}' https://shelfbox.test/api/health || true)
-    assert_eq "$code" "200" "Caddy HTTPS health check failed."
-    code=$(curl -ksS --max-time 10 --resolve shelfbox.test:443:127.0.0.1 \
-      -o "$LOG_DIR/caddy-status.json" -w '%{http_code}' https://shelfbox.test/api/status || true)
-    assert_eq "$code" "200" "Caddy HTTPS status check failed."
-    python3 - "$LOG_DIR/caddy-status.json" <<'PY'
+  CADDY_HTTP_PORT=$(pick_port)
+  CADDY_HTTPS_PORT=$(pick_port)
+  while [ "$CADDY_HTTPS_PORT" = "$CADDY_HTTP_PORT" ]; do
+    CADDY_HTTPS_PORT=$(pick_port)
+  done
+  if ! (cd "$RUN_DIR" && ./shelfbox provider set self-hosted \
+        --issuer https://idp.example.invalid/realms/hermes --client-id smoke-client) \
+        >"$LOG_DIR/provider-remote.log" 2>&1; then
+    cat "$LOG_DIR/provider-remote.log" >&2
+    fail "Could not configure provider for remote smoke test."
+  fi
+  if ! (cd "$RUN_DIR" && ./shelfbox remote caddy --domain shelfbox.test --tls internal \
+        --http-port "$CADDY_HTTP_PORT" --https-port "$CADDY_HTTPS_PORT") \
+        >"$LOG_DIR/remote-caddy.log" 2>&1; then
+    cat "$LOG_DIR/remote-caddy.log" >&2
+    fail "remote caddy setup failed."
+  fi
+  code=$(curl -ksS --max-time 10 \
+    --resolve "shelfbox.test:$CADDY_HTTPS_PORT:127.0.0.1" \
+    -o "$LOG_DIR/caddy-health.json" -w '%{http_code}' \
+    "https://shelfbox.test:$CADDY_HTTPS_PORT/api/health" || true)
+  assert_eq "$code" "200" "Caddy HTTPS health check failed."
+  code=$(curl -ksS --max-time 10 \
+    --resolve "shelfbox.test:$CADDY_HTTPS_PORT:127.0.0.1" \
+    -o "$LOG_DIR/caddy-status.json" -w '%{http_code}' \
+    "https://shelfbox.test:$CADDY_HTTPS_PORT/api/status" || true)
+  assert_eq "$code" "200" "Caddy HTTPS status check failed."
+  python3 - "$LOG_DIR/caddy-status.json" <<'PY'
 import json, sys
 payload = json.load(open(sys.argv[1]))
 assert payload.get("auth_required") is True, payload
 assert payload.get("auth_providers") == ["self-hosted"], payload
 PY
-    code=$(curl -ksS --max-time 10 --resolve shelfbox.test:443:127.0.0.1 \
-      -o /dev/null -w '%{http_code}' https://shelfbox.test/api/auth/me || true)
-    assert_eq "$code" "401" "Caddy HTTPS did not reject anonymous /api/auth/me."
-    if ! (cd "$RUN_DIR" && ./shelfbox doctor) >"$LOG_DIR/cli-doctor-caddy.log" 2>&1; then
-      cat "$LOG_DIR/cli-doctor-caddy.log" >&2
-      fail "doctor failed in Caddy mode."
-    fi
-    grep -Fq '0 failed' "$LOG_DIR/cli-doctor-caddy.log" || fail "doctor reported a failure in Caddy mode."
-    assert_eq "$(stat -c '%a' "$RUN_DIR/.shelbox")" "700" ".shelbox directory mode is not 0700."
-    assert_eq "$(stat -c '%a' "$RUN_DIR/.shelbox/caddy/Caddyfile")" "600" "Caddyfile mode is not 0600."
-    grep -Fq 'reverse_proxy hermes-edge:9120' "$RUN_DIR/.shelbox/caddy/Caddyfile" || fail "Caddyfile does not target the edge-only alias."
-    ! grep -Fq 'reverse_proxy hermes:9120' "$RUN_DIR/.shelbox/caddy/Caddyfile" || fail "Caddyfile targets the default-network service name."
-    if ! (cd "$RUN_DIR" && ./shelfbox remote local) >"$LOG_DIR/remote-local.log" 2>&1; then
-      cat "$LOG_DIR/remote-local.log" >&2
-      fail "remote local failed after Caddy smoke test."
-    fi
-    [ ! -e "$RUN_DIR/.shelbox" ] || fail "Generated remote files remain after remote local."
-    if ! (cd "$RUN_DIR" && ./shelfbox provider set basic) >"$LOG_DIR/provider-basic-after-remote.log" 2>&1; then
-      cat "$LOG_DIR/provider-basic-after-remote.log" >&2
-      fail "Could not restore basic provider after remote smoke test."
-    fi
-    pass "Optional Caddy internal-TLS remote smoke passed and returned to local mode"
-  else
-    pass "Optional Caddy remote smoke skipped because host ports 80/443 are in use"
+  code=$(curl -ksS --max-time 10 \
+    --resolve "shelfbox.test:$CADDY_HTTPS_PORT:127.0.0.1" \
+    -o /dev/null -w '%{http_code}' \
+    "https://shelfbox.test:$CADDY_HTTPS_PORT/api/auth/me" || true)
+  assert_eq "$code" "401" "Caddy HTTPS did not reject anonymous /api/auth/me."
+  if ! (cd "$RUN_DIR" && ./shelfbox doctor) >"$LOG_DIR/cli-doctor-caddy.log" 2>&1; then
+    cat "$LOG_DIR/cli-doctor-caddy.log" >&2
+    fail "doctor failed in Caddy mode."
   fi
+  grep -Fq '0 failed' "$LOG_DIR/cli-doctor-caddy.log" || fail "doctor reported a failure in Caddy mode."
+  assert_eq "$(stat -c '%a' "$RUN_DIR/.shelbox")" "700" ".shelbox directory mode is not 0700."
+  assert_eq "$(stat -c '%a' "$RUN_DIR/.shelbox/caddy/Caddyfile")" "600" "Caddyfile mode is not 0600."
+  grep -Fq 'reverse_proxy hermes-edge:9120' "$RUN_DIR/.shelbox/caddy/Caddyfile" || fail "Caddyfile does not target the edge-only alias."
+  ! grep -Fq 'reverse_proxy hermes:9120' "$RUN_DIR/.shelbox/caddy/Caddyfile" || fail "Caddyfile targets the default-network service name."
+  if ! (cd "$RUN_DIR" && ./shelfbox remote local) >"$LOG_DIR/remote-local.log" 2>&1; then
+    cat "$LOG_DIR/remote-local.log" >&2
+    fail "remote local failed after Caddy smoke test."
+  fi
+  [ ! -e "$RUN_DIR/.shelbox" ] || fail "Generated remote files remain after remote local."
+  if ! (cd "$RUN_DIR" && ./shelfbox provider set basic) >"$LOG_DIR/provider-basic-after-remote.log" 2>&1; then
+    cat "$LOG_DIR/provider-basic-after-remote.log" >&2
+    fail "Could not restore basic provider after remote smoke test."
+  fi
+  pass "Optional Caddy internal-TLS remote smoke passed and returned to local mode"
 fi
 
 # --- Preflight: occupied port creates no resources ------------------------

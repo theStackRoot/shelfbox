@@ -1,4 +1,4 @@
-"""Phase 2 unit tests: validation, provider config, and remote profile generation."""
+"""Unit tests for validation, provider config, and remote profile generation."""
 
 from __future__ import annotations
 

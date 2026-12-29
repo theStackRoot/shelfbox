@@ -1,4 +1,4 @@
-"""Unit tests for the ShelfBox day-2 CLI helpers (no Docker needed)."""
+"""Unit tests for the Shelfbox day-2 CLI helpers (no Docker needed)."""
 
 from __future__ import annotations
 
@@ -375,7 +375,7 @@ class UninstallFailureTests(unittest.TestCase):
                     sb.cmd_uninstall(
                         project, argparse.Namespace(purge=True, yes=True)
                     )
-            self.assertIn("cannot remove ShelfBox containers", str(caught.exception))
+            self.assertIn("cannot remove Shelfbox containers", str(caught.exception))
             self.assertIn("compose down failed", str(caught.exception))
             self.assertTrue((project.backups_dir / "shelfbox-backup-test.tar.gz").is_file())
             docker_mock.assert_not_called()

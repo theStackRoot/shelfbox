@@ -8,5 +8,6 @@
 .DS_Store
 backups/
 .shelbox/
+dist/
 __pycache__/
 *.pyc

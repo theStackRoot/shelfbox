@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ShelfBox day-2 CLI for the project-directory Docker Compose deployment.
+"""Shelfbox day-2 CLI for the project-directory Docker Compose deployment.
 
 The installer in install.sh stays the installation entry point. This CLI adds
 safe backup/restore, digest-pinned updates with rollback, status and doctor
@@ -52,6 +52,12 @@ TAILSCALE_IMAGE = (
     "tailscale/tailscale:stable@sha256:"
     "72c1e19e0aedca96b8533bbb0b4368564410ff20b17e53b804eb6c1f04a31be4"
 )
+PRODUCT_NAME = "Shelfbox"
+VERSION_FILE = "VERSION"
+DEPLOYMENT_STATE_VERSION = 1
+MIN_DOCKER_VERSION = (24, 0, 0)
+MIN_COMPOSE_VERSION = (2, 21, 0)
+MIN_PYTHON_VERSION = (3, 10, 0)
 DEFAULT_EDGE_SUBNET = "172.30.0.0/24"
 DEFAULT_CADDY_HTTP_PORT = 80
 DEFAULT_CADDY_HTTPS_PORT = 443
@@ -547,7 +553,54 @@ CHUNK = 1024 * 1024
 
 
 class ShelfBoxError(Exception):
-    """Fatal, actionable ShelfBox error."""
+    """Fatal, actionable Shelfbox error."""
+
+
+def product_version() -> str:
+    path = Path(__file__).resolve().parent / VERSION_FILE
+    try:
+        version = path.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise ShelfBoxError(f"cannot read {VERSION_FILE}: {exc}") from exc
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        raise ShelfBoxError(f"invalid {VERSION_FILE}: {version!r}")
+    return version
+
+
+def format_version(version: tuple[int, int, int]) -> str:
+    return ".".join(str(part) for part in version)
+
+
+def parse_version(raw: str) -> tuple[int, int, int] | None:
+    match = re.fullmatch(
+        r"v?(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:[-+].*)?", raw.strip()
+    )
+    if not match:
+        return None
+    return tuple(int(part or 0) for part in match.groups())  # type: ignore[return-value]
+
+
+def deployment_state_version(project: Project) -> int:
+    raw = env_get(project, "SHELBOX_STATE_VERSION")
+    if raw is None or raw == "":
+        return DEPLOYMENT_STATE_VERSION
+    if raw == str(DEPLOYMENT_STATE_VERSION):
+        return DEPLOYMENT_STATE_VERSION
+    if re.fullmatch(r"[1-9][0-9]*", raw):
+        try:
+            value = int(raw)
+        except ValueError:
+            value = None
+        if value is not None and value > DEPLOYMENT_STATE_VERSION:
+            raise ShelfBoxError(
+                f"unsupported deployment state version {raw!r}; this Shelfbox "
+                f"release supports {DEPLOYMENT_STATE_VERSION}. Upgrade Shelfbox "
+                "before using this deployment."
+            )
+    raise ShelfBoxError(
+        f"invalid SHELBOX_STATE_VERSION {raw!r}; expected "
+        f"{DEPLOYMENT_STATE_VERSION}"
+    )
 
 
 @dataclass
@@ -677,9 +730,14 @@ def coerce_mode(path: Path, mode: int) -> None:
 
 
 def read_env_lines(project: Project) -> list[str]:
+    if project.env_file.exists() and not project.env_file.is_file():
+        raise ShelfBoxError(f"cannot read {project.env_file}: path is not a regular file")
     if not project.env_file.is_file():
         return []
-    return project.env_file.read_text(encoding="utf-8").splitlines()
+    try:
+        return project.env_file.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise ShelfBoxError(f"cannot read {project.env_file}: {exc}") from exc
 
 
 def env_get(project: Project, key: str) -> str | None:
@@ -820,7 +878,7 @@ def parse_ref(ref: str) -> dict[str, str]:
     }
 
 
-# -- Phase 2 validation and remote configuration helpers --------------------
+# -- Remote profile validation and configuration helpers ---------------------
 
 
 def validate_domain(raw: str) -> str:
@@ -1767,7 +1825,7 @@ def _manifest_from_archive(archive: Path) -> dict[str, Any]:
             try:
                 member = tar.getmember(MANIFEST_NAME)
             except KeyError as exc:
-                raise ShelfBoxError(f"{archive} has no {MANIFEST_NAME}: not a ShelfBox backup") from exc
+                raise ShelfBoxError(f"{archive} has no {MANIFEST_NAME}: not a Shelfbox backup") from exc
             handle = tar.extractfile(member)
             if handle is None:
                 raise ShelfBoxError(f"{archive}: cannot read {MANIFEST_NAME}")
@@ -1779,7 +1837,7 @@ def _manifest_from_archive(archive: Path) -> dict[str, Any]:
     if payload.get("schema") != BACKUP_SCHEMA:
         raise ShelfBoxError(f"{archive}: unsupported backup schema {payload.get('schema')!r}")
     if payload.get("product") != "shelfbox":
-        raise ShelfBoxError(f"{archive}: not a ShelfBox backup")
+        raise ShelfBoxError(f"{archive}: not a Shelfbox backup")
     return payload
 
 
@@ -4483,6 +4541,24 @@ def hardening_problems(project: Project) -> list[str]:
 
 def doctor(project: Project, *, quiet: bool = False) -> list[Check]:
     results: list[Check] = []
+    try:
+        results.append(Check("shelfbox version", True, product_version()))
+    except ShelfBoxError as exc:
+        results.append(Check("shelfbox version", False, str(exc)))
+
+    python_version = ".".join(str(part) for part in sys.version_info[:3])
+    if sys.version_info[:3] < MIN_PYTHON_VERSION:
+        results.append(
+            Check(
+                "python",
+                False,
+                f"{python_version} is older than required "
+                f"{format_version(MIN_PYTHON_VERSION)}",
+            )
+        )
+    else:
+        results.append(Check("python", True, python_version))
+
     if project.env_file.is_file():
         mode = stat.S_IMODE(project.env_file.stat().st_mode)
         if mode & 0o077:
@@ -4540,18 +4616,67 @@ def doctor(project: Project, *, quiet: bool = False) -> list[Check]:
     if not shutil.which("docker"):
         results.append(Check("docker engine", False, "docker is not installed"))
     else:
-        version = docker(project, "--version", timeout=30)
-        if version.returncode == 0:
+        version = docker(
+            project, "version", "--format", "{{.Server.Version}}", timeout=30
+        )
+        if version.returncode != 0:
             results.append(
-                Check("docker engine", True, _decode(version.stdout).strip() or "docker")
+                Check(
+                    "docker engine",
+                    False,
+                    "cannot query Docker Engine; is the daemon running and accessible?",
+                )
             )
         else:
-            results.append(Check("docker engine", False, "docker --version failed"))
-        compose_version = compose(project, "version", timeout=30)
+            raw = _decode(version.stdout).strip()
+            parsed = parse_version(raw)
+            if parsed is None:
+                results.append(
+                    Check("docker engine", False, f"cannot parse Docker version {raw!r}")
+                )
+            elif parsed < MIN_DOCKER_VERSION:
+                results.append(
+                    Check(
+                        "docker engine",
+                        False,
+                        f"{raw} is older than required "
+                        f"{format_version(MIN_DOCKER_VERSION)}",
+                    )
+                )
+            else:
+                results.append(Check("docker engine", True, raw))
+
+        compose_version = compose(project, "version", "--short", timeout=30)
         if compose_version.returncode != 0:
-            results.append(Check("docker compose", False, "Compose v2 is not available"))
+            results.append(
+                Check(
+                    "docker compose",
+                    False,
+                    f"Compose v{format_version(MIN_COMPOSE_VERSION)} or newer is not available",
+                )
+            )
         else:
-            results.append(Check("docker compose", True, _decode(compose_version.stdout).strip()))
+            raw = _decode(compose_version.stdout).strip()
+            parsed = parse_version(raw)
+            if parsed is None:
+                results.append(
+                    Check(
+                        "docker compose",
+                        False,
+                        f"cannot parse Docker Compose version {raw!r}",
+                    )
+                )
+            elif parsed < MIN_COMPOSE_VERSION:
+                results.append(
+                    Check(
+                        "docker compose",
+                        False,
+                        f"{raw} is older than required "
+                        f"v{format_version(MIN_COMPOSE_VERSION)}",
+                    )
+                )
+            else:
+                results.append(Check("docker compose", True, raw))
 
     state: dict[str, Any] | None = None
     state_error: str | None = None
@@ -4730,10 +4855,18 @@ def doctor(project: Project, *, quiet: bool = False) -> list[Check]:
 
 def status(project: Project) -> int:
     if not project.env_file.is_file() and not project.compose_file.is_file():
-        print(f"ShelfBox is not installed at {project.root}.")
+        print(f"Shelfbox is not installed at {project.root}.")
         return 0
     current = current_image_ref(project)
-    print("ShelfBox status")
+    print("Shelfbox status")
+    try:
+        print(f"  version     : {product_version()}")
+    except ShelfBoxError as exc:
+        print(f"  version     : broken ({exc})")
+    try:
+        print(f"  state schema: {deployment_state_version(project)}")
+    except ShelfBoxError as exc:
+        print(f"  state schema: unsupported ({exc})")
     print(f"  project     : {project.root}")
     try:
         print(f"  image pin   : {current or 'unset'}")
@@ -4852,14 +4985,14 @@ def cmd_start(project: Project, args: argparse.Namespace) -> int:
     if failed:
         details = "; ".join(f"{item.name}: {item.detail}" for item in failed)
         raise ShelfBoxError(f"service did not become healthy: {details}")
-    print("ShelfBox is running.")
+    print("Shelfbox is running.")
     return 0
 
 
 def cmd_stop(project: Project, args: argparse.Namespace) -> int:
     del args
     stop_service(project)
-    print("ShelfBox is stopped.")
+    print("Shelfbox is stopped.")
     return 0
 
 
@@ -4873,7 +5006,7 @@ def cmd_restart(project: Project, args: argparse.Namespace) -> int:
     if failed:
         details = "; ".join(f"{item.name}: {item.detail}" for item in failed)
         raise ShelfBoxError(f"service did not become healthy: {details}")
-    print("ShelfBox restarted.")
+    print("Shelfbox restarted.")
     return 0
 
 
@@ -5087,7 +5220,7 @@ def cmd_uninstall(project: Project, args: argparse.Namespace) -> int:
         proc = compose(project, "down", "--remove-orphans", timeout=300)
         if proc.returncode != 0:
             raise ShelfBoxError(
-                f"cannot remove ShelfBox containers: {_tail(proc.stderr or proc.stdout)}"
+                f"cannot remove Shelfbox containers: {_tail(proc.stderr or proc.stdout)}"
             )
     removed: list[str] = []
     if args.purge:
@@ -5132,9 +5265,9 @@ def cmd_uninstall(project: Project, args: argparse.Namespace) -> int:
                     f"{project.backups_dir}: {exc}"
                 ) from exc
             removed.append(str(project.backups_dir))
-        print("ShelfBox purged.")
+        print("Shelfbox purged.")
     else:
-        print("ShelfBox runtime removed; data volume and backups kept.")
+        print("Shelfbox runtime removed; data volume and backups kept.")
     for item in removed:
         print(f"  removed: {item}")
     return 0
@@ -5143,7 +5276,12 @@ def cmd_uninstall(project: Project, args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="shelfbox",
-        description="Operate the ShelfBox Hermes deployment.",
+        description="Operate the Shelfbox Hermes deployment.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"{PRODUCT_NAME} {product_version()}",
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -5319,10 +5457,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None, project: Project | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    proj = project or Project(Path(__file__).resolve().parent)
     try:
+        parser = build_parser()
+        args = parser.parse_args(argv)
+        proj = project or Project(Path(__file__).resolve().parent)
+        deployment_state_version(proj)
         return args.func(proj, args)
     except ShelfBoxError as exc:
         print(f"shelfbox: error: {exc}", file=sys.stderr)
