@@ -22,7 +22,7 @@ Installation uses a normal user account with Docker access. No root install, hos
 
 | Resource | Minimum | Recommended |
 | --- | --- | --- |
-| Disk free | 2 GiB | 5 GiB or more |
+| Disk free | 2 GiB (backup, update, and restore refuse below this before stopping service) | 5 GiB or more |
 | Memory | 1 GB | 2–4 GB |
 | CPU | 1 CPU | 2 CPUs or more |
 

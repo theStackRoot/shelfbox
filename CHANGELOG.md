@@ -2,6 +2,21 @@
 
 All notable changes to Shelfbox are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Shelfbox uses semantic versioning for its own release, independent of the pinned Hermes Agent image.
 
+## [Unreleased]
+
+### Added
+
+- `./shelfbox monitor` for scheduled health monitoring with state-change notifications, owner-only state under `.shelbox/monitor-state.json`, and an optional executable `hooks/notify.sh` alert hook.
+- User-level systemd timer examples for monitoring alongside backups, plus production monitoring, alert, and production-readiness documentation.
+
+### Changed
+
+- Backup, restore, and Hermes image update commands refuse before changing service state when less than 2 GiB of disk space remains.
+- Pre-update and pre-restore safety archives keep the newest three per kind instead of accumulating without bound.
+- `doctor` validates the latest backup checksum sidecar format; full digest verification remains part of restore.
+- Release upgrade metadata must hash every managed archive file and rejects missing or extra hashes.
+- CI can be run manually with `workflow_dispatch`; added actionlint workflow, Dependabot for GitHub Actions, and a pull-request checklist.
+
 ## [0.1.0] - 2026-12-29
 
 ### Added

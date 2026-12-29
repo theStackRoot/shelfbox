@@ -38,7 +38,8 @@ Reports are reviewed and handled on a best-effort basis. Confirmed issues are fi
 - **Backups and state:** Backups, `.env`, `.shelbox/`, and the Hermes data volume contain secrets and user data. Backups are unencrypted by default. Protect, encrypt, and copy them securely.
 - **Secrets handling:** Shelfbox must not pass secrets in command arguments, logs, Compose output, or host `.env`; passwords use standard input. Known secret values and secret-shaped patterns are redacted from command errors and local diagnostics. If you find a secret leak, treat it as a security issue and rotate the exposed credential.
 - **Diagnostics:** `./shelfbox diagnostics` writes a local owner-only archive and never uploads it. Log excerpts require explicit `--logs` opt-in because container and Hermes logs may contain user data. Review archives before sharing.
-- **Release integrity:** Production installs should use verified release archives with checksum verification and, where available, GitHub build provenance. Untagged branches and custom images are unsupported.
+- **Release integrity:** Production installs should use verified release archives with checksum verification and, where available, GitHub build provenance. Untagged branches and custom images are unsupported. Release metadata must hash every managed archive file, and release upgrade rejects missing or extra hashes.
+- **Supply chain:** CI runs Gitleaks, Trivy filesystem and secret scans, shell syntax/lint checks, workflow lint with actionlint, unit and compatibility tests, and Docker smoke tests on both architectures. Dependabot checks pinned GitHub Actions weekly; major action updates still require review against the release checklist.
 
 Third-party vulnerabilities in Hermes Agent, Caddy, Tailscale, Docker, or the host operating system are generally outside Shelfbox's code scope, but report them if Shelfbox's configuration or documentation makes them worse.
 

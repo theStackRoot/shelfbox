@@ -341,6 +341,17 @@ class ReleaseUpgradeTests(unittest.TestCase):
                 sb.upgrade_release(project, bad_meta)
             self.assertIn("tag does not match", str(caught.exception))
 
+    def test_release_archive_requires_complete_file_hashes(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            project = self._old_project(root / "project")
+            missing = make_release_archive(
+                root / "missing", version="0.2.3", metadata_overrides={"files": {}}
+            )
+            with self.assertRaises(sb.ShelfBoxError) as caught:
+                sb.upgrade_release(project, missing)
+            self.assertIn("missing file hashes", str(caught.exception))
+
 
 class RedactionAndBackupVisibilityTests(unittest.TestCase):
     def test_redaction_masks_secret_values_and_patterns(self):

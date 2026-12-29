@@ -17,6 +17,8 @@ A Shelfbox release is built from a clean commit tagged `vX.Y.Z` matching `VERSIO
 
 ## Build and verify the package
 
+Before tagging, run the full CI workflow manually with `workflow_dispatch` on the release commit and verify `scripts/verify-release-build.sh` passes locally.
+
 1. Push tag `vX.Y.Z` at the release commit.
 2. Confirm the release workflow checks out the tag checkout cleanly, runs tests and scans, and builds the artifact with `scripts/build-release.py`.
 3. Confirm the build refuses dirty trees, mismatched tags, missing changelog sections, unpinned images, or detected secrets.

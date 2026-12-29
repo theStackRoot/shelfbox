@@ -12,8 +12,8 @@ Shelfbox is not a desktop app, a permanent management console, or a multi-user p
 - Local-only basic auth bootstrap, self-hosted OIDC, and Nous Portal OAuth provider selection.
 - Opt-in Caddy HTTPS and Tailscale Serve profiles with a bounded edge network and no public Hermes ports.
 - Stopped-volume backups with manifests and SHA-256 checksums; validated restore with safety copy.
-- Host-side digest-pinned Hermes image updates with pre-update backup and rollback.
-- `status`, `doctor`, `logs`, lifecycle, provider, remote, backup, restore, update, and uninstall commands.
+- Host-side digest-pinned Hermes image updates with pre-update backup, disk-space preflight, and rollback.
+- `status`, `doctor`, `monitor`, `logs`, lifecycle, provider, remote, backup, restore, update, and uninstall commands.
 - Versioned release archives with checksums, changelog, release notes, SBOM, and build provenance.
 
 ## Requirements
@@ -62,6 +62,7 @@ Run commands from the Shelfbox directory:
 | --- | --- |
 | `./shelfbox status [--json]` | Show Shelfbox version, Hermes image pin, container, Webapp listener/auth gate, provider, remote mode, volume, and latest backup age. |
 | `./shelfbox doctor [--quiet] [--json]` | Check support-matrix versions, resolved-Compose hardening, exposure, auth, remote files, backups, and disk. |
+| `./shelfbox monitor` | Run doctor checks for scheduled monitoring and notify only when health state changes. |
 | `./shelfbox diagnostics [--logs]` | Write a local owner-only redacted support archive; logs require explicit opt-in. |
 | `./shelfbox logs [-f] [--tail N]` | Read Hermes container logs. |
 | `./shelfbox start` / `stop` / `restart` | Control the service and verify health. |
@@ -92,6 +93,7 @@ Read [docs/product-contract.md](docs/product-contract.md), [docs/remote-access.m
 
 - [Product contract](docs/product-contract.md) — scope, ownership, versions, compatibility, and non-goals.
 - [Support matrix](docs/support-matrix.md) — supported hosts, versions, and tested configurations.
+- [Production readiness](docs/production-readiness.md) — operational controls for hosts, network, backups, monitoring, updates, releases, and incidents.
 - [Installation](docs/installation.md) — verified archive install, configuration, and non-interactive setup.
 - [First run](docs/first-run.md) — Webapp access and provider onboarding.
 - [Daily operations](docs/operations.md) — CLI commands, Compose access, and lifecycle.

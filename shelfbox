@@ -43,9 +43,12 @@ from typing import Any, Callable
 
 DEFAULT_WEBAPP_PORT = 9120
 DEFAULT_BACKUP_KEEP = 7
+DEFAULT_SAFETY_KEEP = 3
 BACKUP_MAX_AGE_HOURS = 26
 MIN_DISK_BYTES = 2 * 1024**3
 RECOMMENDED_DISK_BYTES = 5 * 1024**3
+MONITOR_STATE_PATH = ".shelbox/monitor-state.json"
+MONITOR_NOTIFY_HOOK = "hooks/notify.sh"
 BACKUP_SCHEMA = 1
 MANIFEST_NAME = "manifest.json"
 DATA_PREFIX = "data"
@@ -3636,6 +3639,7 @@ def create_archive(
 
     write_checksum(archive)
     verify_archive(archive)
+    prune_safety_archives(project, kind)
     return archive
 
 
@@ -3645,6 +3649,15 @@ def list_backup_archives(project: Project) -> list[Path]:
     return sorted(project.backups_dir.glob("shelfbox-backup-*.tar.gz"))
 
 
+def _remove_archives(archives: list[Path]) -> None:
+    for archive in archives:
+        with contextlib.suppress(OSError):
+            archive.unlink()
+        sidecar = checksum_path(archive)
+        with contextlib.suppress(OSError):
+            sidecar.unlink()
+
+
 def prune_backups(project: Project, keep: int) -> list[Path]:
     if keep <= 0:
         return []
@@ -3652,13 +3665,37 @@ def prune_backups(project: Project, keep: int) -> list[Path]:
     if len(archives) <= keep:
         return []
     removed = archives[:-keep]
-    for archive in removed:
-        with contextlib.suppress(OSError):
-            archive.unlink()
-        sidecar = checksum_path(archive)
-        with contextlib.suppress(OSError):
-            sidecar.unlink()
+    _remove_archives(removed)
     return removed
+
+
+def prune_safety_archives(
+    project: Project, kind: str, keep: int = DEFAULT_SAFETY_KEEP
+) -> list[Path]:
+    if kind not in ("pre-update", "pre-restore") or keep <= 0:
+        return []
+    if not project.backups_dir.is_dir():
+        return []
+    archives = sorted(project.backups_dir.glob(f"shelfbox-{kind}-*.tar.gz"))
+    if len(archives) <= keep:
+        return []
+    removed = archives[:-keep]
+    _remove_archives(removed)
+    return removed
+
+
+def require_disk_space(
+    project: Project, operation: str, minimum_bytes: int = MIN_DISK_BYTES
+) -> None:
+    try:
+        free = shutil.disk_usage(project.root).free
+    except OSError as exc:
+        raise ShelfBoxError(f"cannot check free disk space for {operation}: {exc}") from exc
+    if free < minimum_bytes:
+        raise ShelfBoxError(
+            f"not enough free disk space for {operation}: "
+            f"{free // 1024**2} MiB free, need at least {minimum_bytes // 1024**2} MiB"
+        )
 
 
 def _load_staged_volume_data(
@@ -3726,6 +3763,7 @@ def run_backup(
     if not project.compose_file.is_file():
         raise ShelfBoxError(f"missing compose file: {project.compose_file}")
     with mutation_lock(project, "backup"):
+        require_disk_space(project, "backup")
         was_running = bool(container_details(project)["running"])
         if was_running:
             stop_service(project)
@@ -3770,6 +3808,7 @@ def run_restore(project: Project, archive: Path) -> dict[str, Any]:
     archive = archive.resolve()
     with staged_archive(archive) as (staged, manifest):
         with mutation_lock(project, "restore"):
+            require_disk_space(project, "restore")
             probe_hermes_image(project, current_image_ref(project))
             tx = begin_transaction(project, "restore")
             tx.stack_touched = True
@@ -4090,6 +4129,7 @@ def apply_update(project: Project, ref: str) -> dict[str, Any]:
     if parsed["digest"] == current_parsed["digest"]:
         return {"changed": False, "ref": current_parsed["ref"]}
     with mutation_lock(project, "update"):
+        require_disk_space(project, "update")
         ensure_target_runs_here(project, parsed["ref"])
         if not _image_present(project, current_parsed["ref"]):
             _pull_image(project, current_parsed["ref"])
@@ -6597,14 +6637,25 @@ def doctor(project: Project, *, quiet: bool = False) -> list[Check]:
         else:
             latest = archives[-1]
             sidecar = checksum_path(latest)
-            if not sidecar.is_file():
+            try:
+                digest = read_checksum(latest)
+            except (ShelfBoxError, OSError, UnicodeError) as exc:
                 results.append(
-                    Check("latest backup checksum", False, f"missing sidecar {sidecar}")
+                    Check("latest backup checksum", False, f"invalid sidecar {sidecar}: {exc}")
                 )
             else:
-                results.append(
-                    Check("latest backup checksum", True, f"{latest.name} + .sha256")
-                )
+                if not digest:
+                    results.append(
+                        Check("latest backup checksum", False, f"missing sidecar {sidecar}")
+                    )
+                else:
+                    results.append(
+                        Check(
+                            "latest backup checksum",
+                            True,
+                            f"{latest.name} + .sha256 (format valid; restore verifies the full digest)",
+                        )
+                    )
             age_hours = (time.time() - latest.stat().st_mtime) / 3600
             if age_hours > BACKUP_MAX_AGE_HOURS:
                 results.append(
@@ -6619,6 +6670,103 @@ def doctor(project: Project, *, quiet: bool = False) -> list[Check]:
                     Check("latest backup age", True, f"{latest.name} is {age_hours:.1f} h old")
                 )
     return results
+
+
+def _monitor_state_path(project: Project) -> Path:
+    return project.root / MONITOR_STATE_PATH
+
+
+def _read_monitor_failures(project: Project) -> list[str]:
+    path = _monitor_state_path(project)
+    if path.is_symlink() or not path.is_file():
+        return []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return []
+    if (
+        not isinstance(payload, dict)
+        or payload.get("schema") != 1
+        or not isinstance(payload.get("failures"), list)
+        or not all(isinstance(item, str) for item in payload["failures"])
+    ):
+        return []
+    return list(payload["failures"])
+
+
+def _write_monitor_failures(project: Project, failures: list[str]) -> None:
+    root = project.root / ".shelbox"
+    if root.is_symlink() or (root.exists() and not root.is_dir()):
+        raise ShelfBoxError(
+            ".shelbox must be a regular directory to store monitor state"
+        )
+    ensure_private_dir(root)
+    payload = {
+        "schema": 1,
+        "failures": failures,
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    atomic_write(
+        _monitor_state_path(project),
+        json.dumps(payload, indent=2, sort_keys=True) + "\n",
+        mode=0o600,
+    )
+
+
+def _notify_monitor(project: Project, message: str) -> bool:
+    print(message)
+    hook = project.root / MONITOR_NOTIFY_HOOK
+    if not hook.is_file() or not os.access(hook, os.X_OK):
+        return False
+    try:
+        proc = subprocess.run(
+            [str(hook), message],
+            cwd=str(project.root),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=60,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        print(f"notify hook timed out: {MONITOR_NOTIFY_HOOK}")
+        return False
+    except OSError as exc:
+        print(f"notify hook could not run ({type(exc).__name__}): {MONITOR_NOTIFY_HOOK}")
+        return False
+    if proc.returncode != 0:
+        print(
+            f"notify hook failed with exit status {proc.returncode}: "
+            f"{MONITOR_NOTIFY_HOOK}"
+        )
+        return False
+    return True
+
+
+def monitor(project: Project) -> dict[str, Any]:
+    results = doctor(project)
+    failures = [
+        redact_secret_values(f"{item.name}: {item.detail}")
+        for item in results
+        if not item.ok and not item.warning
+    ]
+    previous = _read_monitor_failures(project)
+    changed = failures != previous
+    notified = False
+    if changed:
+        _write_monitor_failures(project, failures)
+        host = socket.gethostname()
+        if failures:
+            message = f"Shelfbox on {host} has a problem:\n" + "\n".join(failures)
+        else:
+            message = f"Shelfbox on {host} is healthy again."
+        message = redact_secret_values(message)
+        notified = _notify_monitor(project, message)
+    return {
+        "changed": changed,
+        "healthy": not failures,
+        "failures": failures,
+        "notified": notified,
+    }
 
 
 class FirstRunBrowserHandoff:
@@ -7652,19 +7800,29 @@ def staged_release_archive(archive: Path):
                     ) from exc
                 if not isinstance(sbom_payload, dict) or sbom_payload.get("bomFormat") != "CycloneDX":
                     raise ShelfBoxError("sbom.cdx.json is not a CycloneDX document")
-            if "files" in metadata:
-                file_hashes = _validated_release_files_map(
-                    metadata["files"], "RELEASE.json"
+            if "files" not in metadata:
+                raise ShelfBoxError("release metadata is missing file hashes")
+            file_hashes = _validated_release_files_map(
+                metadata["files"], "RELEASE.json"
+            )
+            expected_hashed = set(files) - {"RELEASE.json", "sbom.cdx.json"}
+            missing_hashes = sorted(expected_hashed - set(file_hashes))
+            extra_hashes = sorted(set(file_hashes) - expected_hashed)
+            if missing_hashes:
+                raise ShelfBoxError(
+                    "release metadata is missing file hashes for: "
+                    + ", ".join(missing_hashes)
                 )
-                for relative, expected_hash in file_hashes.items():
-                    if relative not in files:
-                        raise ShelfBoxError(
-                            f"release archive is missing hashed file {relative}"
-                        )
-                    if hashlib.sha256(files[relative]).hexdigest() != expected_hash:
-                        raise ShelfBoxError(
-                            f"release archive file hash mismatch for {relative}"
-                        )
+            if extra_hashes:
+                raise ShelfBoxError(
+                    "release metadata hashes unexpected files: "
+                    + ", ".join(extra_hashes)
+                )
+            for relative, expected_hash in file_hashes.items():
+                if hashlib.sha256(files[relative]).hexdigest() != expected_hash:
+                    raise ShelfBoxError(
+                        f"release archive file hash mismatch for {relative}"
+                    )
             yield {
                 "files": files,
                 "metadata": metadata,
@@ -8496,6 +8654,12 @@ def cmd_doctor(project: Project, args: argparse.Namespace) -> int:
     return 1 if failures else 0
 
 
+def cmd_monitor(project: Project, args: argparse.Namespace) -> int:
+    del args
+    monitor(project)
+    return 0
+
+
 def cmd_logs(project: Project, args: argparse.Namespace) -> int:
     extra: list[str] = []
     if args.tail is not None:
@@ -8894,6 +9058,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--json", action="store_true", help="emit redacted machine-readable JSON"
     )
     doctor_parser.set_defaults(func=cmd_doctor)
+
+    monitor_parser = sub.add_parser(
+        "monitor",
+        help="run doctor checks and notify only when health state changes",
+    )
+    monitor_parser.set_defaults(func=cmd_monitor)
 
     diagnostics_parser = sub.add_parser(
         "diagnostics",
