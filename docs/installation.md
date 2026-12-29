@@ -1,6 +1,33 @@
 # Installation
 
-Install Shelfbox on a supported Linux host from a verified release archive. Source checkouts are for development; production hosts should install tagged release artifacts.
+Install Shelfbox on a supported Linux host or macOS host with Docker Desktop. Production hosts should install tagged release artifacts. Source checkouts are for development.
+
+## One-command install
+
+On Linux or macOS with Docker already installed and running:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/theStackRoot/shelfbox/main/get.sh | bash
+```
+
+The bootstrapper downloads the latest stable GitHub release, verifies its SHA-256 checksum, validates archive members, and extracts the verified release into `$HOME/shelfbox` before running `./install.sh`. It does not install Docker or Python; install Docker (Docker Desktop on macOS) and Python 3.10 or newer first. On macOS, use Docker Desktop with Linux containers; local loopback mode is supported, while remote Caddy/Tailscale profiles target Linux hosts.
+
+Pass first-install flags after `bash -s --`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/theStackRoot/shelfbox/main/get.sh | bash -s -- --browser
+```
+
+Select another release or directory with environment variables placed on the `bash` side of the pipe:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/theStackRoot/shelfbox/main/get.sh | \
+  SHELBOX_VERSION=0.1.0 SHELBOX_INSTALL_DIR="$HOME/shelfbox" bash
+```
+
+Running the same command against an existing Shelfbox directory (`shelfbox` and `.env` present) performs `./shelfbox release upgrade` with the downloaded verified archive instead of overwriting the installation. To require GitHub build provenance verification before installing, install the GitHub CLI (`gh`) and set `SHELBOX_VERIFY_ATTESTATION=1`.
+
+For a pinned, manually verified production install, continue with the archive steps below:
 
 ## 1. Verify the release
 
@@ -27,7 +54,7 @@ cd "shelfbox-v<version>"
 
 `install.sh` is a thin host-preflight entry point. It checks the host prerequisites, then delegates installation and reconciliation to `./shelfbox install`. Before creating `.env`, containers, networks, or volumes, the installer checks:
 
-- Linux and `amd64`/`arm64`.
+- Linux or macOS with Docker Desktop and `amd64`/`arm64`.
 - Docker CLI, daemon access, Docker Engine version, and Compose plugin version.
 - Python version, `curl`, required Compose files, `VERSION`, and `.env.example`.
 - Any Compose overrides referenced by `COMPOSE_FILE` in an existing `.env`.
@@ -93,7 +120,7 @@ Remote settings such as public URL, edge subnet, TLS mode, and host UID/GID are 
 
 ## What installation does not do
 
-- No root installer, host package installation, systemd unit, or global `/opt/shelfbox` directory.
+- No root installer, host package installation, systemd unit, or global `/opt/shelfbox` directory. `get.sh` never installs Docker, Python, or host packages.
 - No custom Hermes image or host bind mount for `/opt/data`.
 - No public listener by default.
 - No automatic firewall or DNS changes.

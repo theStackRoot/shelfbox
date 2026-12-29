@@ -41,6 +41,26 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+
+def _configure_platform_tool_path() -> None:
+    if sys.platform != "darwin":
+        return
+    current = os.environ.get("PATH", "").split(os.pathsep)
+    extra = [
+        path
+        for path in (
+            "/Applications/Docker.app/Contents/Resources/bin",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+        )
+        if os.path.isdir(path) and path not in current
+    ]
+    if extra:
+        os.environ["PATH"] = os.pathsep.join([*extra, *current])
+
+
+_configure_platform_tool_path()
+
 DEFAULT_WEBAPP_PORT = 9120
 DEFAULT_BACKUP_KEEP = 7
 DEFAULT_SAFETY_KEEP = 3
@@ -7021,8 +7041,8 @@ def verify_basic_login(port: int, username: str, password: str) -> None:
 
 
 def _install_preflight(project: Project) -> tuple[int, str]:
-    if os.uname().sysname != "Linux":
-        raise ShelfBoxError("Shelfbox supports Linux only.")
+    if os.uname().sysname not in ("Linux", "Darwin"):
+        raise ShelfBoxError("Shelfbox supports Linux and macOS with Docker Desktop only.")
     machine = os.uname().machine.lower()
     if machine not in ("x86_64", "amd64", "aarch64", "arm64"):
         raise ShelfBoxError(

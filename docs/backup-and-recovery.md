@@ -61,7 +61,7 @@ Restore copies the archive and checksum into a private staging directory, valida
 
 ## Routine backup automation
 
-Schedule backups from your own user account; Shelfbox installs no timer or root service. Example user cron entry:
+Schedule backups from your own user account; Shelfbox installs no timer or root service. Example user cron entry on Linux or macOS:
 
 ```cron
 17 4 * * * cd /home/you/shelfbox && ./shelfbox backup >> /home/you/.local/state/shelfbox-backup.log 2>&1

@@ -1,6 +1,6 @@
 # Shelfbox
 
-Shelfbox is a production-oriented Linux server product for running the official Hermes Agent Docker image as a single-owner, single-host deployment. It provides a terminal CLI, the official Hermes Webapp, verified releases, and host-side backup, update, and recovery workflows.
+Shelfbox is a production-oriented Linux server product for running the official Hermes Agent Docker image as a single-owner, single-host deployment, with local macOS Docker Desktop support. It provides a terminal CLI, the official Hermes Webapp, verified releases, and host-side backup, update, and recovery workflows.
 
 Shelfbox is not a desktop app, a permanent management console, or a multi-user platform. Hermes owns onboarding, model setup, profiles, agents, messaging, and application backups. The official Webapp is on port `9120`; the deprecated `9119` dashboard is unsupported.
 
@@ -18,7 +18,7 @@ Shelfbox is not a desktop app, a permanent management console, or a multi-user p
 
 ## Requirements
 
-- Linux on `amd64` or `arm64`; tested on Ubuntu 24.04 LTS in CI.
+- Linux on `amd64` or `arm64`; tested on Ubuntu 24.04 LTS in CI. Local loopback operation is also supported on macOS with Docker Desktop.
 - Docker Engine `24.0.0` or newer with the Compose plugin `2.21.0` or newer.
 - Python `3.10` or newer and `curl`; normal-user access to Docker.
 - At least 2 GiB free disk and 1 GB RAM; 5 GiB free disk, 2–4 GB RAM, and 2 CPUs recommended.
@@ -27,7 +27,19 @@ Shelfbox is not a desktop app, a permanent management console, or a multi-user p
 
 See [docs/support-matrix.md](docs/support-matrix.md) for the exact support contract. Unsupported host configurations fail preflight.
 
-## Install from a verified release
+## Install
+
+### One-command install
+
+On Linux or macOS with Docker already installed and running (Docker Desktop on macOS):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/theStackRoot/shelfbox/main/get.sh | bash
+```
+
+The bootstrapper downloads the latest stable release, verifies its SHA-256 checksum and archive contents, extracts it into `$HOME/shelfbox`, and runs `./install.sh`. It passes install flags after `bash -s --`, supports `SHELBOX_VERSION` and `SHELBOX_INSTALL_DIR`, and uses `release upgrade` when pointed at an existing installation. It does not install Docker or Python. See [docs/installation.md](docs/installation.md#one-command-install).
+
+### Install from a verified release
 
 Download the release archive, checksums, SBOM, and release notes from GitHub Releases. Verify the archive before extracting it:
 

@@ -6,6 +6,8 @@ All notable changes to Shelfbox are documented in this file. The format follows 
 
 ### Added
 
+- `get.sh` one-command release bootstrapper for Linux and macOS: downloads the latest stable GitHub release, verifies SHA-256 and archive members, supports pinned versions and install directories, optional `gh attestation verify`, and upgrades existing installations through `release upgrade`.
+- macOS Docker Desktop support for local loopback deployments, with Docker Desktop CLI path handling and Linux-host requirement retained for Tailscale remote profiles.
 - `./shelfbox monitor` for scheduled health monitoring with state-change notifications, owner-only state under `.shelbox/monitor-state.json`, and an optional executable `hooks/notify.sh` alert hook.
 - User-level systemd timer examples for monitoring alongside backups, plus production monitoring, alert, and production-readiness documentation.
 

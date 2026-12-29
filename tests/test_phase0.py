@@ -187,6 +187,7 @@ class VersionAndNamingTests(unittest.TestCase):
             PROJECT_ROOT / "CHANGELOG.md",
             PROJECT_ROOT / ".env.example",
             PROJECT_ROOT / "install.sh",
+            PROJECT_ROOT / "get.sh",
             PROJECT_ROOT / "compose.yaml",
             PROJECT_ROOT / "compose.caddy.yaml",
             PROJECT_ROOT / "compose.tailscale.yaml",

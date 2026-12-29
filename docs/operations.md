@@ -73,7 +73,7 @@ Persistent=true
 WantedBy=timers.target
 ```
 
-Enable with `systemctl --user daemon-reload && systemctl --user enable --now shelfbox-monitor.timer shelfbox-backup.timer`. On a headless server, run `loginctl enable-linger "$USER"` if your distribution requires it for user timers to run while you are logged out.
+Enable with `systemctl --user daemon-reload && systemctl --user enable --now shelfbox-monitor.timer shelfbox-backup.timer`. On a headless Linux server, run `loginctl enable-linger "$USER"` if your distribution requires it for user timers to run while you are logged out. On macOS, schedule the same commands with a `launchd` agent or cron instead of systemd.
 
 ## Lifecycle
 

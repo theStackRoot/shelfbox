@@ -10,6 +10,7 @@ import io
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -220,6 +221,25 @@ class MonitoringTests(unittest.TestCase):
         parser = sb.build_parser()
         args = parser.parse_args(["monitor"])
         self.assertIs(args.func, sb.cmd_monitor)
+
+    def test_install_preflight_accepts_macos_docker_desktop(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            project = make_project(Path(tmp_name))
+            project.env_file.unlink()
+            proc = subprocess.CompletedProcess(["docker"], 0, b"29.10.2\n", b"")
+            with mock.patch.object(
+                sb.os, "uname", return_value=mock.Mock(sysname="Darwin", machine="arm64")
+            ), mock.patch.object(
+                sb.shutil, "which", return_value="/usr/bin/tool"
+            ), mock.patch.object(sb, "docker", return_value=proc), mock.patch.object(
+                sb, "compose", return_value=subprocess.CompletedProcess(["docker"], 0, b"2.24.0\n", b"")
+            ), mock.patch.object(
+                sb, "compose_config", return_value={"services": {"hermes": {}}}
+            ), mock.patch.object(sb, "semantic_compose_problems", return_value=[]), \
+                    mock.patch.object(sb, "host_port_in_use", return_value=False):
+                port, image = sb._install_preflight(project)
+            self.assertEqual(port, 9120)
+            self.assertEqual(image, NEW_REF)
 
     def test_doctor_rejects_malformed_latest_backup_checksum_sidecar(self):
         with tempfile.TemporaryDirectory() as tmp_name:

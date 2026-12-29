@@ -6,17 +6,17 @@ Shelfbox preflight checks the host before creating files, containers, volumes, o
 
 | Component | Supported | Notes |
 | --- | --- | --- |
-| Operating system | Linux | Non-Linux hosts are rejected. |
+| Operating system | Linux server; macOS with Docker Desktop | Local loopback operation is supported on both. Remote Caddy/Tailscale profiles are supported on Linux hosts; Tailscale needs Linux `/dev/net/tun`. Other operating systems are rejected. |
 | CPU architecture | `amd64`, `arm64` | Other architectures are rejected. |
-| Tested distribution | Ubuntu 24.04 LTS (`amd64`, `arm64`) | CI runs unit, release, compatibility, and Docker smoke checks on supported runners. |
+| Tested distribution | Ubuntu 24.04 LTS (`amd64`, `arm64`) | CI runs unit, release, compatibility, and Docker smoke checks on Linux runners; macOS scripts and unit tests run in CI. |
 | Docker Engine | `24.0.0` or newer | Must be reachable by the installing user. |
 | Docker Compose plugin | `2.21.0` or newer (`docker compose`) | The standalone `docker-compose` v1 command is unsupported. |
-| Python | `3.10` or newer (`python3`) | Required for `./shelfbox` and tests. |
+| Python | `3.10` or newer (`python3`) | Required for `get.sh`, `./shelfbox`, and tests. |
 | Shell | Bash | Used by `install.sh` and test scripts. |
 | Network tools | `curl` | Required by the installer. |
 | Standard tools | GNU coreutils, util-linux, `awk`, `sed`, `tar`, `gzip` | Present on supported Linux distributions. |
 
-Installation uses a normal user account with Docker access. No root install, host package installation, systemd unit, or host-global `/opt/shelfbox` directory is used. Other Linux distributions may work but are not covered by the tested support matrix.
+Installation uses a normal user account with Docker access. On macOS, use Docker Desktop with Linux containers and Python 3.10 or newer; the Docker Engine and Compose version requirements apply to Docker Desktop. No root install, host package installation, systemd unit, or host-global `/opt/shelfbox` directory is used. Other Linux distributions may work but are not covered by the tested support matrix.
 
 ## Resource requirements
 

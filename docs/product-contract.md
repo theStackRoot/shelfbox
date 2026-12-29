@@ -1,6 +1,6 @@
 # Product contract
 
-Shelfbox is a Linux server product for one Hermes Agent deployment per host directory. It is operated through the terminal CLI and the official Hermes Webapp. Shelfbox does not replace Hermes application features.
+Shelfbox is a Linux server product for one Hermes Agent deployment per host directory, with local Docker Desktop support on macOS. It is operated through the terminal CLI and the official Hermes Webapp. Shelfbox does not replace Hermes application features.
 
 ## Product scope
 
@@ -29,7 +29,7 @@ Shelfbox does not provide model setup, agents, profiles, messaging channels, plu
 
 | Class | Paths | Ownership and rules |
 | --- | --- | --- |
-| Release-managed | `shelfbox`, `install.sh`, `compose*.yaml`, `.env.example`, `VERSION`, release metadata, `LICENSE`, `CHANGELOG.md`, `SECURITY.md`, `README.md`, `docs/` | Replaced only by verified Shelfbox releases. Do not edit for local configuration. |
+| Release-managed | `shelfbox`, `install.sh`, `compose*.yaml`, `.env.example`, `VERSION`, release metadata, `LICENSE`, `CHANGELOG.md`, `SECURITY.md`, `README.md`, `docs/` | Replaced only by verified Shelfbox releases. Do not edit for local configuration. `get.sh` is the source-repository release bootstrapper and is not installed into project state. |
 | Generated | `.shelbox/` | Owner-only generated Caddy/Tailscale configuration, transaction recovery files, monitor state, and operational state. Recreated or updated by lifecycle and remote commands. |
 | Runtime lock | `.shelfbox.lock` | Owner-only non-blocking OS file lock per project. The OS releases it automatically when the process exits or crashes; it is not a PID file. |
 | Release baseline | `.shelfbox-release.json` | Owner-only installed managed-file hashes used to refuse ambiguous local modifications before a Shelfbox release upgrade. |
@@ -60,7 +60,7 @@ The default pin in `.env.example` and `compose.yaml` changes only in a Shelfbox 
 
 ## Threat model and security boundaries
 
-Shelfbox targets one trusted owner on one Linux host.
+Shelfbox targets one trusted owner on one Linux host or one macOS host with Docker Desktop. Remote Caddy and Tailscale profiles target a Linux host; Tailscale requires `/dev/net/tun`.
 
 - **Single owner:** Anyone who signs in to Hermes controls the agent, tools, credentials, and data. There are no Shelfbox user accounts or per-user roles. Self-hosted OIDC must restrict access at the identity provider to the owner; otherwise multiple IdP accounts may act as owner.
 - **Docker is privileged:** Access to the Docker daemon or the `docker` group is equivalent to root on the host. Treat Docker access as privileged administration.
@@ -70,11 +70,11 @@ Shelfbox targets one trusted owner on one Linux host.
 - **Tailscale Serve:** Serve is tailnet-only. Funnel is unsupported. The node hostname is visible in Certificate Transparency logs.
 - **Secrets:** Credentials are stored in the Hermes data volume or owner-only generated files. Secrets are never passed in command arguments, `.env` on the host, Compose output, logs, or diagnostics. Passwords are passed to official commands on standard input.
 - **Backups:** Host backups contain secrets and user data. They are unencrypted by default. Protect, encrypt externally if required, and store offsite copies accordingly.
-- **Host services:** Shelfbox requires no root install, host package changes, systemd unit, or permanent daemon. Scheduler recipes use the operator's own user-level tools.
+- **Host services:** Shelfbox requires no root install, host package changes, systemd unit, or permanent daemon. Scheduler recipes use the operator's own user-level tools (systemd on Linux or launchd/cron on macOS).
 
 ## Non-goals
 
-- Desktop or mobile applications, Electron wrappers, a permanent Shelfbox dashboard, or a bundled web console.
+- Desktop or mobile applications, Electron wrappers, a permanent Shelfbox dashboard, or a bundled web console. The macOS path is Docker Desktop plus the same CLI and Webapp; Shelfbox ships no native macOS app.
 - Duplicating Hermes authentication, onboarding, model setup, profiles, agents, messaging, plugins, or app-level backup/import.
 - Supporting the deprecated `9119` dashboard or its legacy configuration keys.
 - Multi-user accounts, role-based access, tenant isolation, or per-profile containers.

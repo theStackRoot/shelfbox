@@ -1,10 +1,11 @@
 # Production readiness
 
-Shelfbox is designed for one trusted owner on one Linux host with normal-user Docker access. This checklist covers the operational controls expected before exposing a deployment beyond loopback and when maintaining it over time.
+Shelfbox is designed for one trusted owner on one Linux host with normal-user Docker access, or local use on macOS with Docker Desktop. This checklist covers the operational controls expected before exposing a deployment beyond loopback and when maintaining it over time.
 
 ## Host and isolation
 
-- Use a supported Linux `amd64` or `arm64` host from [support-matrix.md](support-matrix.md).
+- Use a supported Linux `amd64`/`arm64` host or macOS Docker Desktop from [support-matrix.md](support-matrix.md); remote profiles target Linux hosts.
+- Bootstrap from a published release with `get.sh` or verify a release archive manually; both checksum verification and optional provenance checks apply before extraction.
 - Keep Docker Engine, the Compose plugin, the host kernel, and security updates current through the host's own package process; Shelfbox does not install host packages or a root service.
 - Run Shelfbox as the owning user. Docker access is root-equivalent; limit membership in the `docker` group and the Docker socket.
 - Keep one project directory and one Hermes gateway per named `/opt/data` volume. Never start a second gateway or restore while another gateway mounts the volume.

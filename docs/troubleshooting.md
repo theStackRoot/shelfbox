@@ -13,7 +13,7 @@ Do not paste `.env`, backups, data-volume files, private keys, auth keys, or raw
 
 ## Installation and preflight failures
 
-- **Unsupported operating system or architecture:** Shelfbox supports Linux on `amd64` and `arm64` only.
+- **Unsupported operating system or architecture:** Shelfbox supports Linux and macOS with Docker Desktop on `amd64` and `arm64`. Remote Tailscale profiles require Linux `/dev/net/tun`.
 - **Docker Engine/Compose version failure:** upgrade to Docker Engine `24.0.0` or newer with Compose plugin `2.21.0` or newer.
 - **Python version failure:** install Python `3.10` or newer.
 - **Docker daemon unreachable:** start Docker and verify the user can run `docker`. Membership in the `docker` group is privileged host access.

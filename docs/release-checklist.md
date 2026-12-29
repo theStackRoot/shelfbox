@@ -8,7 +8,8 @@ A Shelfbox release is built from a clean commit tagged `vX.Y.Z` matching `VERSIO
 - [ ] `README.md`, `docs/`, and `SECURITY.md` describe only supported behaviour and contain no internal phase labels.
 - [ ] Default Hermes image pin in `.env.example` and `compose.yaml` matches and is digest-pinned. Any pin move has passed compatibility, install, upgrade, migration, and rollback checks on `amd64` and `arm64`.
 - [ ] `docs/support-matrix.md` matches tested runner images and minimum tool versions.
-- [ ] Unit tests pass on minimum and current supported Python versions.
+- [ ] Unit tests pass on minimum and current supported Python versions, including macOS syntax/unit coverage.
+- [ ] `get.sh` passes checksum, path-safety, fresh install, and existing-install upgrade tests against the release archive layout.
 - [ ] Shell syntax checks, Python compile checks, and release-build smoke checks pass.
 - [ ] Docker smoke tests pass on Linux `amd64` and `arm64`, including install, lifecycle, auth enforcement, backup, restore, tamper rejection, failed-update safety, provider flows, and remote profiles. Unit tests cover update success, rollback, and incomplete-rollback reporting.
 - [ ] Public-command compatibility tests pass against every supported Hermes image pin and current stable release.
