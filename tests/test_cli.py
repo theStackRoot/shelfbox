@@ -1,4 +1,4 @@
-"""Unit tests for the ShelfBox day-2 CLI helpers (no Docker needed)."""
+"""Unit tests for the Shelfbox day-2 CLI helpers (no Docker needed)."""
 
 from __future__ import annotations
 
@@ -246,7 +246,9 @@ class EnvAndHardeningTests(unittest.TestCase):
             self.assertEqual(sb.hardening_problems(project), [])
             compose = project.compose_file
             compose.write_text(
-                compose.read_text(encoding="utf-8").replace("no-new-privileges:true", ""),
+                compose.read_text(encoding="utf-8").replace(
+                    "no-new-privileges:true", "no-new-privileges:false"
+                ),
                 encoding="utf-8",
             )
             problems = sb.hardening_problems(project)
@@ -375,7 +377,7 @@ class UninstallFailureTests(unittest.TestCase):
                     sb.cmd_uninstall(
                         project, argparse.Namespace(purge=True, yes=True)
                     )
-            self.assertIn("cannot remove ShelfBox containers", str(caught.exception))
+            self.assertIn("cannot remove Shelfbox containers", str(caught.exception))
             self.assertIn("compose down failed", str(caught.exception))
             self.assertTrue((project.backups_dir / "shelfbox-backup-test.tar.gz").is_file())
             docker_mock.assert_not_called()
@@ -421,6 +423,8 @@ class UpdateApplyAndRollbackTests(unittest.TestCase):
             with mock.patch.object(sb, "_image_present", return_value=True), \
                  mock.patch.object(sb, "ensure_target_runs_here", return_value=None), \
                  mock.patch.object(sb, "_pull_image"), \
+                 mock.patch.object(sb, "verify_pulled_image"), \
+                 mock.patch.object(sb, "probe_hermes_image"), \
                  mock.patch.object(sb, "container_details", return_value={"running": True}), \
                  mock.patch.object(sb, "stop_service"), \
                  mock.patch.object(
@@ -441,9 +445,12 @@ class UpdateApplyAndRollbackTests(unittest.TestCase):
             bad = [sb.Check("webapp health", False, "broken")]
             ok = [sb.Check("webapp health", True, "ok")]
             restored: list[Path] = []
+            ok_proc = subprocess.CompletedProcess(["compose"], 0, b"", b"")
             with mock.patch.object(sb, "_image_present", return_value=True), \
                  mock.patch.object(sb, "ensure_target_runs_here", return_value=None), \
                  mock.patch.object(sb, "_pull_image"), \
+                 mock.patch.object(sb, "verify_pulled_image"), \
+                 mock.patch.object(sb, "probe_hermes_image"), \
                  mock.patch.object(sb, "container_details", return_value={"running": True}), \
                  mock.patch.object(sb, "stop_service"), \
                  mock.patch.object(
@@ -451,7 +458,8 @@ class UpdateApplyAndRollbackTests(unittest.TestCase):
                      return_value=project.backups_dir / "pre-update.tar.gz",
                  ), \
                  mock.patch.object(sb, "start_service"), \
-                 mock.patch.object(sb, "compose"), \
+                 mock.patch.object(sb, "compose", return_value=ok_proc), \
+                 mock.patch.object(sb, "project_volume_name", return_value="test-volume"), \
                  mock.patch.object(
                      sb, "load_volume_data", side_effect=lambda proj, path: restored.append(Path(path))
                  ), \
@@ -467,24 +475,32 @@ class UpdateApplyAndRollbackTests(unittest.TestCase):
     def test_restore_failure_puts_previous_data_back(self):
         with tempfile.TemporaryDirectory() as tmp_name:
             project = make_project(Path(tmp_name))
-            archive = project.root / "backup.tar.gz"
-            archive.write_bytes(b"archive")
+            archive = make_archive(Path(tmp_name), [("data/keep.txt", b"payload")])
             safety = project.backups_dir / "safety.tar.gz"
             loaded: list[Path] = []
+            main_loaded: list[Path] = []
             bad = [sb.Check("webapp health", False, "broken")]
-            with mock.patch.object(sb, "verify_archive", return_value={"file_count": 1, "created_at": "x"}), \
+            ok_proc = subprocess.CompletedProcess(["compose"], 0, b"", b"")
+            with mock.patch.object(sb, "probe_hermes_image"), \
                  mock.patch.object(sb, "container_details", return_value={"running": True}), \
                  mock.patch.object(sb, "stop_service"), \
                  mock.patch.object(sb, "create_archive", return_value=safety), \
+                 mock.patch.object(
+                     sb,
+                     "_load_staged_volume_data",
+                     side_effect=lambda proj, path, manifest: main_loaded.append(Path(path)),
+                 ), \
                  mock.patch.object(sb, "load_volume_data", side_effect=lambda proj, path: loaded.append(Path(path))), \
                  mock.patch.object(sb, "start_service"), \
-                 mock.patch.object(sb, "compose"), \
+                 mock.patch.object(sb, "compose", return_value=ok_proc), \
+                 mock.patch.object(sb, "project_volume_name", return_value="test-volume"), \
                  mock.patch.object(sb, "verify_runtime", side_effect=[bad, [sb.Check("ok", True, "")]]):
                 with self.assertRaises(sb.ShelfBoxError) as caught:
                     sb.run_restore(project, archive)
             self.assertIn("restore failed", str(caught.exception))
             self.assertIn("previous data put back", str(caught.exception))
-            self.assertEqual(loaded, [archive, safety])
+            self.assertEqual(len(main_loaded), 1)
+            self.assertEqual(loaded, [safety])
 
 
 if __name__ == "__main__":
