@@ -119,6 +119,35 @@ class ImageValidationTests(unittest.TestCase):
                     sb.configured_image(project, "SHELBOX_CADDY_IMAGE", sb.CADDY_IMAGE)
             self.assertIn("pinned by tag and digest", str(caught.exception))
 
+    def test_configured_image_requires_tag_and_rejects_malformed_refs(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            project = make_project(Path(tmp_name))
+            digest = "sha256:" + "a" * 64
+            for valid in (
+                f"caddy:2.11.9-alpine@{digest}",
+                f"localhost:5000/caddy:2.11.9-alpine@{digest}",
+            ):
+                with mock.patch.object(sb, "env_get", return_value=valid):
+                    self.assertEqual(
+                        sb.configured_image(
+                            project, "SHELBOX_CADDY_IMAGE", sb.CADDY_IMAGE
+                        ),
+                        valid,
+                    )
+            for invalid in (
+                f"caddy@{digest}",
+                f"caddy:1:2@{digest}",
+                f"caddy:1@{digest}@sha256:{'b' * 64}",
+                f"caddy:1@sha1:{'a' * 64}",
+            ):
+                with self.subTest(invalid=invalid), mock.patch.object(
+                    sb, "env_get", return_value=invalid
+                ):
+                    with self.assertRaises(sb.ShelfBoxError):
+                        sb.configured_image(
+                            project, "SHELBOX_CADDY_IMAGE", sb.CADDY_IMAGE
+                        )
+
     def test_backup_refuses_unpinned_hermes_image_before_stopping(self):
         with tempfile.TemporaryDirectory() as tmp_name:
             project = make_project(Path(tmp_name))
