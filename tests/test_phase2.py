@@ -1327,6 +1327,36 @@ class ListenerAndDoctorTests(unittest.TestCase):
                     sb.remote_mode_config_problems(project, {}, "tailscale"), []
                 )
 
+    def test_remote_mode_config_problems_reports_unreadable_caddyfile(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            project = make_project(
+                Path(tmp_name),
+                "SHELBOX_REMOTE_MODE=caddy\n"
+                "COMPOSE_FILE=compose.yaml:compose.caddy.yaml\n"
+                "SHELBOX_PUBLIC_URL=https://hermes.example.com\n"
+                "SHELBOX_EDGE_SUBNET=172.30.0.0/24\n"
+                "SHELBOX_CADDY_DOMAIN=hermes.example.com\n",
+            )
+            caddy_dir = project.root / ".shelbox" / "caddy"
+            caddy_dir.mkdir(parents=True)
+            (caddy_dir / "Caddyfile").write_bytes(b"\xff\xfe")
+            with mock.patch.object(
+                sb, "semantic_compose_problems", return_value=[]
+            ), mock.patch.object(
+                sb,
+                "service_container_details",
+                return_value={"running": True, "status": "running", "id": "cid"},
+            ), mock.patch.object(
+                sb,
+                "_docker_port_lines",
+                return_value=["80/tcp -> 0.0.0.0:80", "443/tcp -> 0.0.0.0:443"],
+            ):
+                problems = sb.remote_mode_config_problems(project, {}, "caddy")
+            self.assertTrue(
+                any("cannot read" in item and "Caddyfile" in item for item in problems),
+                problems,
+            )
+
     def test_remote_file_permissions_checks_owner_only(self):
         with tempfile.TemporaryDirectory() as tmp_name:
             project = make_project(Path(tmp_name))

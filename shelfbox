@@ -1172,7 +1172,10 @@ def current_image_ref(project: Project) -> str:
     if configured:
         return configured
     if project.compose_file.is_file():
-        text = project.compose_file.read_text(encoding="utf-8")
+        try:
+            text = project.compose_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise ShelfBoxError(f"cannot read {project.compose_file}: {exc}") from exc
         match = re.search(
             r"image:\s*\$\{HERMES_IMAGE:-(?P<default>[^}]+)\}", text
         )
@@ -5970,71 +5973,75 @@ def remote_mode_config_problems(project: Project, state: dict[str, Any], mode: s
         if not caddyfile.is_file():
             problems.append(f"{CADDY_DIR}/Caddyfile is missing")
         else:
-            content = caddyfile.read_text(encoding="utf-8")
-            if "admin off" not in content:
-                problems.append("Caddyfile does not disable the admin API")
-            expected_upstream = f"reverse_proxy {CADDY_EDGE_UPSTREAM}"
-            if expected_upstream not in content:
-                problems.append(
-                    f"Caddyfile must proxy via the edge-only alias {CADDY_EDGE_UPSTREAM}"
-                )
-            if "reverse_proxy hermes:9120" in content:
-                problems.append(
-                    "Caddyfile uses the Compose service name and can bypass the bounded edge network"
-                )
-            expected_domain = env_get(project, "SHELBOX_CADDY_DOMAIN") or ""
-            if not expected_domain:
-                problems.append("SHELBOX_CADDY_DOMAIN is missing")
+            try:
+                content = caddyfile.read_text(encoding="utf-8")
+            except (OSError, UnicodeError) as exc:
+                problems.append(f"cannot read {CADDY_DIR}/Caddyfile: {exc}")
             else:
-                try:
-                    validate_domain(expected_domain)
-                except ShelfBoxError as exc:
-                    problems.append(str(exc))
-                expected_authority = (
-                    expected_domain
-                    if caddy_https_port == DEFAULT_CADDY_HTTPS_PORT
-                    else f"{expected_domain}:{caddy_https_port}"
-                )
-                expected_site = (
-                    f"https://{expected_authority}"
-                    if caddy_http_port != DEFAULT_CADDY_HTTP_PORT
-                    or caddy_https_port != DEFAULT_CADDY_HTTPS_PORT
-                    else expected_domain
-                )
-                if f"{expected_site} {{" not in content:
-                    problems.append("Caddyfile does not match SHELBOX_CADDY_DOMAIN/ports")
-            tls_mode = env_get(project, "SHELBOX_CADDY_TLS_MODE") or "letsencrypt"
-            if tls_mode not in ("letsencrypt", "provided", "internal"):
-                problems.append(f"invalid Caddy TLS mode {tls_mode!r}")
-            if tls_mode == "provided":
-                for name in ("cert.pem", "key.pem"):
-                    if not (caddy_dir / "tls" / name).is_file():
-                        problems.append(f"{CADDY_DIR}/tls/{name} is missing")
-                if "tls /etc/caddy/tls/cert.pem /etc/caddy/tls/key.pem" not in content:
-                    problems.append("Caddyfile does not use the provided certificate files")
-            elif tls_mode == "internal" and "tls internal" not in content:
-                problems.append("Caddyfile does not enable the internal CA")
-            if caddy_http_port != DEFAULT_CADDY_HTTP_PORT:
-                if f"http_port {caddy_http_port}" not in content:
+                if "admin off" not in content:
+                    problems.append("Caddyfile does not disable the admin API")
+                expected_upstream = f"reverse_proxy {CADDY_EDGE_UPSTREAM}"
+                if expected_upstream not in content:
                     problems.append(
-                        f"Caddyfile does not configure http_port {caddy_http_port}"
+                        f"Caddyfile must proxy via the edge-only alias {CADDY_EDGE_UPSTREAM}"
                     )
-            if caddy_https_port != DEFAULT_CADDY_HTTPS_PORT:
-                if f"https_port {caddy_https_port}" not in content:
+                if "reverse_proxy hermes:9120" in content:
                     problems.append(
-                        f"Caddyfile does not configure https_port {caddy_https_port}"
+                        "Caddyfile uses the Compose service name and can bypass the bounded edge network"
                     )
-            if expected_domain:
-                authority = (
-                    expected_domain
-                    if caddy_https_port == DEFAULT_CADDY_HTTPS_PORT
-                    else f"{expected_domain}:{caddy_https_port}"
-                )
-                expected_public = f"https://{authority}"
-                if public_url != expected_public:
-                    problems.append(
-                        f"SHELBOX_PUBLIC_URL must be {expected_public!r} for domain {expected_domain!r}"
+                expected_domain = env_get(project, "SHELBOX_CADDY_DOMAIN") or ""
+                if not expected_domain:
+                    problems.append("SHELBOX_CADDY_DOMAIN is missing")
+                else:
+                    try:
+                        validate_domain(expected_domain)
+                    except ShelfBoxError as exc:
+                        problems.append(str(exc))
+                    expected_authority = (
+                        expected_domain
+                        if caddy_https_port == DEFAULT_CADDY_HTTPS_PORT
+                        else f"{expected_domain}:{caddy_https_port}"
                     )
+                    expected_site = (
+                        f"https://{expected_authority}"
+                        if caddy_http_port != DEFAULT_CADDY_HTTP_PORT
+                        or caddy_https_port != DEFAULT_CADDY_HTTPS_PORT
+                        else expected_domain
+                    )
+                    if f"{expected_site} {{" not in content:
+                        problems.append("Caddyfile does not match SHELBOX_CADDY_DOMAIN/ports")
+                tls_mode = env_get(project, "SHELBOX_CADDY_TLS_MODE") or "letsencrypt"
+                if tls_mode not in ("letsencrypt", "provided", "internal"):
+                    problems.append(f"invalid Caddy TLS mode {tls_mode!r}")
+                if tls_mode == "provided":
+                    for name in ("cert.pem", "key.pem"):
+                        if not (caddy_dir / "tls" / name).is_file():
+                            problems.append(f"{CADDY_DIR}/tls/{name} is missing")
+                    if "tls /etc/caddy/tls/cert.pem /etc/caddy/tls/key.pem" not in content:
+                        problems.append("Caddyfile does not use the provided certificate files")
+                elif tls_mode == "internal" and "tls internal" not in content:
+                    problems.append("Caddyfile does not enable the internal CA")
+                if caddy_http_port != DEFAULT_CADDY_HTTP_PORT:
+                    if f"http_port {caddy_http_port}" not in content:
+                        problems.append(
+                            f"Caddyfile does not configure http_port {caddy_http_port}"
+                        )
+                if caddy_https_port != DEFAULT_CADDY_HTTPS_PORT:
+                    if f"https_port {caddy_https_port}" not in content:
+                        problems.append(
+                            f"Caddyfile does not configure https_port {caddy_https_port}"
+                        )
+                if expected_domain:
+                    authority = (
+                        expected_domain
+                        if caddy_https_port == DEFAULT_CADDY_HTTPS_PORT
+                        else f"{expected_domain}:{caddy_https_port}"
+                    )
+                    expected_public = f"https://{authority}"
+                    if public_url != expected_public:
+                        problems.append(
+                            f"SHELBOX_PUBLIC_URL must be {expected_public!r} for domain {expected_domain!r}"
+                        )
         details = service_container_details(project, "caddy")
         if not details["running"]:
             problems.append(f"caddy container is not running (state {details['status']})")
@@ -6409,8 +6416,8 @@ def doctor(project: Project, *, quiet: bool = False) -> list[Check]:
     else:
         results.append(Check(".env permissions", False, "missing .env; run ./install.sh"))
 
-    current = current_image_ref(project)
     try:
+        current = current_image_ref(project)
         parse_ref(current)
     except ShelfBoxError as exc:
         results.append(Check("image pin", False, str(exc)))
@@ -8130,7 +8137,12 @@ def status_json_data(project: Project) -> dict[str, Any]:
     except ShelfBoxError as exc:
         state_schema = None
         data["state_schema_error"] = str(exc)
-    current = current_image_ref(project)
+    image_pin_error: str | None = None
+    try:
+        current = current_image_ref(project)
+    except ShelfBoxError as exc:
+        current = ""
+        image_pin_error = str(exc)
     pin_valid = False
     try:
         parse_ref(current)
@@ -8215,6 +8227,8 @@ def status_json_data(project: Project) -> dict[str, Any]:
             "auth_gate": webapp_snapshot.get("auth_gate"),
         }
     )
+    if image_pin_error:
+        data["image_pin_error"] = image_pin_error
     return _redact_json_value(data)
 
 
@@ -8576,7 +8590,6 @@ def status(project: Project) -> int:
     if not project.env_file.is_file() and not project.compose_file.is_file():
         print(f"Shelfbox is not installed at {project.root}.")
         return 0
-    current = current_image_ref(project)
     print("Shelfbox status")
     try:
         print(f"  version     : {product_version()}")
@@ -8588,6 +8601,7 @@ def status(project: Project) -> int:
         print(f"  state schema: unsupported ({exc})")
     print(f"  project     : {project.root}")
     try:
+        current = current_image_ref(project)
         print(f"  image pin   : {current or 'unset'}")
         parse_ref(current)
     except ShelfBoxError as exc:
