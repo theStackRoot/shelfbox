@@ -83,6 +83,8 @@ Enable with `systemctl --user daemon-reload && systemctl --user enable --now she
 ./shelfbox restart
 ```
 
+`start`, `stop`, and `restart` cover every service in the active profile: `hermes` only in local mode, or `hermes` plus `caddy` or `tailscale` in remote mode. Stop waits until every active service has stopped; restart restarts the full active stack and verifies Hermes health plus edge service status.
+
 Each mutating command (`install`, `start`, `stop`, `restart`, `provider`, `remote`, `backup`, `restore`, `update --apply/--latest`, and `uninstall`) takes one owner-only OS lock per project at `.shelfbox.lock`. The lock is non-blocking and releases automatically if a process crashes. A concurrent mutation fails cleanly and names the running operation; read-only commands remain available. Do not delete `.shelfbox.lock` while an operation is active.
 
 Configuration changes (install reconciliation, providers, remote profiles, updates, and restores) are transactional. Shelfbox stops the affected service after validation, captures host `.env`, generated `.shelbox/` files, Hermes configuration and secret files, registration state, and service/profile state, then applies, starts the effective stack, and verifies health and authentication before clearing the snapshot. On failure it restores the snapshot, restarts the previous stack in its previous mode, verifies it, and reports each rollback check. An incomplete rollback keeps private recovery files under `.shelbox/transactions/` and prints their paths; never claim restoration from an incomplete rollback.

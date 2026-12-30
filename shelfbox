@@ -1562,6 +1562,18 @@ def remote_mode(project: Project) -> str:
     return value
 
 
+def profile_services(mode: str) -> tuple[str, ...]:
+    if mode == "caddy":
+        return ("hermes", "caddy")
+    if mode == "tailscale":
+        return ("hermes", "tailscale")
+    return ("hermes",)
+
+
+def active_profile_services(project: Project) -> tuple[str, ...]:
+    return profile_services(remote_mode(project))
+
+
 def provider_disabled(state: dict[str, Any], provider: str) -> bool:
     disabled = state.get("disabled_plugins")
     if not isinstance(disabled, list):
@@ -2364,15 +2376,38 @@ def verify_runtime(
         time.sleep(interval)
 
 
+def _profile_service_running(project: Project, service: str) -> bool:
+    details = (
+        container_details(project)
+        if service == "hermes"
+        else service_container_details(project, service)
+    )
+    return bool(details["running"])
+
+
 def stop_service(project: Project, timeout: float = 120.0) -> None:
-    proc = compose(project, "stop", "hermes", timeout=180)
+    services = active_profile_services(project)
+    proc = compose(project, "stop", *services, timeout=180)
     if proc.returncode != 0:
-        raise ShelfBoxError(f"cannot stop service: {_tail(proc.stderr or proc.stdout)}")
+        raise ShelfBoxError(
+            f"cannot stop services {', '.join(services)}: "
+            f"{_tail(proc.stderr or proc.stdout)}"
+        )
     deadline = time.monotonic() + timeout
-    while container_details(project)["running"] and time.monotonic() < deadline:
+    still_running = [
+        service for service in services if _profile_service_running(project, service)
+    ]
+    while still_running and time.monotonic() < deadline:
         time.sleep(0.5)
-    if container_details(project)["running"]:
-        raise ShelfBoxError("the service did not stop")
+        still_running = [
+            service
+            for service in services
+            if _profile_service_running(project, service)
+        ]
+    if still_running:
+        raise ShelfBoxError(
+            "services did not stop: " + ", ".join(still_running)
+        )
 
 
 def start_service(project: Project, *, recreate: bool = False) -> None:
@@ -5598,11 +5633,7 @@ def semantic_compose_problems(
         top_networks = {}
 
     problems: list[str] = []
-    active = ["hermes"]
-    if mode == "caddy":
-        active.append("caddy")
-    elif mode == "tailscale":
-        active.append("tailscale")
+    active = list(profile_services(mode))
 
     def check_common(name: str, service: dict[str, Any], role: str) -> None:
         image = service.get("image")
@@ -8777,23 +8808,31 @@ def cmd_start(project: Project, args: argparse.Namespace) -> int:
 def cmd_stop(project: Project, args: argparse.Namespace) -> int:
     del args
     with mutation_lock(project, "stop"):
+        services = active_profile_services(project)
         stop_service(project)
-    print("Shelfbox is stopped.")
+    print(f"Shelfbox is stopped (services: {', '.join(services)}).")
     return 0
 
 
 def cmd_restart(project: Project, args: argparse.Namespace) -> int:
     del args
     with mutation_lock(project, "restart"):
-        proc = compose(project, "restart", "hermes")
+        services = active_profile_services(project)
+        proc = compose(project, "restart", *services)
         if proc.returncode != 0:
-            raise ShelfBoxError(f"cannot restart service: {_tail(proc.stderr or proc.stdout)}")
+            raise ShelfBoxError(
+                f"cannot restart services {', '.join(services)}: "
+                f"{_tail(proc.stderr or proc.stdout)}"
+            )
         checks = verify_runtime(project)
         failed = [item for item in checks if not item.ok]
         if failed:
             details = "; ".join(f"{item.name}: {item.detail}" for item in failed)
             raise ShelfBoxError(f"service did not become healthy: {details}")
-    print("Shelfbox restarted.")
+        for service in services:
+            if service != "hermes":
+                wait_service_running(project, service, timeout=45)
+    print(f"Shelfbox restarted (services: {', '.join(services)}).")
     return 0
 
 
