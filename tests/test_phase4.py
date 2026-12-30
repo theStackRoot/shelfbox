@@ -302,6 +302,45 @@ class ReleaseUpgradeTests(unittest.TestCase):
             )
             self.assertEqual(project.env_file.read_bytes(), env_before)
 
+    def test_release_upgrade_preflight_failure_leaves_stack_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            project = self._old_project(root / "project")
+            old_shelfbox = (project.root / "shelfbox").read_text()
+            old_version = (project.root / "VERSION").read_text()
+            archive = make_release_archive(root, version="0.2.0")
+            with mock.patch.object(
+                sb, "_install_preflight", side_effect=sb.ShelfBoxError("preflight failed")
+            ), mock.patch.object(sb, "_install_locked") as install, mock.patch.object(
+                sb, "project_volume_name", return_value="test-volume"
+            ), mock.patch.object(
+                sb,
+                "container_details",
+                return_value={"running": True, "status": "running"},
+            ), mock.patch.object(sb, "_service_running", return_value=False), \
+                 mock.patch.object(
+                     sb, "docker", return_value=ok_proc(returncode=1)
+                 ), mock.patch.object(sb, "compose") as compose, \
+                 mock.patch.object(sb, "start_service") as start, \
+                 mock.patch.object(
+                     sb,
+                     "verify_runtime",
+                     return_value=[sb.Check("webapp health", True, "ok")],
+                 ), mock.patch.object(sb, "wait_service_healthy"), \
+                 mock.patch.object(sb, "seal_volume_permissions"):
+                with self.assertRaises(sb.ShelfBoxError) as caught:
+                    sb.upgrade_release(project, archive)
+            self.assertIn("preflight failed", str(caught.exception))
+            self.assertIn(
+                "previous release files and configuration restored",
+                str(caught.exception),
+            )
+            install.assert_not_called()
+            compose.assert_not_called()
+            start.assert_not_called()
+            self.assertEqual((project.root / "shelfbox").read_text(), old_shelfbox)
+            self.assertEqual((project.root / "VERSION").read_text(), old_version)
+
     def test_release_upgrade_refuses_modified_managed_files(self):
         with tempfile.TemporaryDirectory() as tmp_name:
             root = Path(tmp_name)
