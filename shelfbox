@@ -799,14 +799,17 @@ _REDACTION_ENV_RE = re.compile(
 )
 _REDACTION_JSON_RE = re.compile(
     r'(?i)("(?:password|password_hash|secret|client_secret|authkey|auth_key|'
-    r'oidc_client_secret|registration_secret)"\s*:\s*)"[^"]*"'
+    r'token|access_token|refresh_token|api_key|apikey|oidc_client_secret|'
+    r'registration_secret)"\s*:\s*)"[^"]*"'
 )
 _REDACTION_YAML_RE = re.compile(
     r"(?im)^(\s*(?:client_secret|password|password_hash|secret|authkey|"
-    r"auth_key|token|api_key|oidc_client_secret|registration_secret)\s*:\s*).+$"
+    r"auth_key|token|access_token|refresh_token|api_key|apikey|"
+    r"oidc_client_secret|registration_secret)\s*:\s*).+$"
 )
 _REDACTION_KEYVALUE_RE = re.compile(
-    r"(?i)\b((?:client_)?secret|password_hash|password|token|auth[_-]?key)"
+    r"(?i)\b((?:client_)?secret|password_hash|password|token|access_token|"
+    r"refresh_token|api_key|apikey|auth[_-]?key)"
     r"\s*([:=])\s*(\"[^\"]*\"|'[^']*'|[^\s,;]+)"
 )
 _REDACTION_ENV_KV_RE = re.compile(
@@ -1205,6 +1208,14 @@ def parse_ref(ref: str) -> dict[str, str]:
         "digest": f"sha256:{match.group('digest')}",
         "ref": ref.strip(),
     }
+
+
+def validated_current_image_ref(project: Project, image_ref: str | None = None) -> str:
+    image = (image_ref or current_image_ref(project) or "").strip()
+    if not image:
+        raise ShelfBoxError("cannot determine the Hermes image from .env")
+    parse_ref(image)
+    return image
 
 
 # -- Remote profile validation and configuration helpers ---------------------
@@ -1657,9 +1668,7 @@ def _hermes_volume_command(
 ) -> list[str]:
     if not project.compose_file.is_file():
         raise ShelfBoxError(f"missing compose file: {project.compose_file}")
-    image = current_image_ref(project)
-    if not image:
-        raise ShelfBoxError("cannot determine the Hermes image from .env")
+    image = validated_current_image_ref(project)
     volume = project_volume_name(project)
     if docker(project, "volume", "inspect", volume, timeout=30).returncode != 0:
         if not allow_create_volume:
@@ -2082,8 +2091,8 @@ def configured_image(project: Project, env_key: str, default: str) -> str:
         return default
     if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value):
         raise ShelfBoxError(f"{env_key} contains invalid characters")
-    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:@-]+", value):
-        raise ShelfBoxError(f"{env_key} is not a valid container image reference")
+    if not DIGEST_PINNED_RE.fullmatch(value):
+        raise ShelfBoxError(f"{env_key} must be pinned by tag and digest")
     return value
 
 
@@ -2716,7 +2725,7 @@ def begin_transaction(
             "tailscale_running": _service_running(project, "tailscale"),
         }
         manifest["service"] = service
-        image_ref = current_image_ref(project)
+        image_ref = validated_current_image_ref(project)
         manifest["image_ref"] = image_ref
         if old_mode == "tailscale":
             aux_volume = compose_volume_name(project, "tailscale-state")
@@ -2885,6 +2894,37 @@ def rollback_transaction(
         checks[name] = True
         return result
 
+    def finish() -> dict[str, Any]:
+        ok = bool(checks) and all(checks.values()) and not errors
+        result: dict[str, Any] = {
+            "ok": ok,
+            "errors": errors,
+            "checks": checks,
+            "recovery_path": None,
+        }
+        if ok:
+            shutil.rmtree(tx.directory, ignore_errors=True)
+            _transaction_cleanup(project)
+        else:
+            os.chmod(tx.directory, 0o700)
+            atomic_write(
+                tx.directory / "rollback-result.json",
+                json.dumps(
+                    {
+                        "ok": False,
+                        "errors": errors,
+                        "checks": checks,
+                        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+                + "\n",
+                mode=0o600,
+            )
+            result["recovery_path"] = str(tx.directory)
+        return result
+
     manifest = tx.manifest
     if tx.stack_touched:
         def stop_current() -> None:
@@ -2893,6 +2933,12 @@ def rollback_transaction(
                 raise ShelfBoxError(_tail(proc.stderr or proc.stdout))
 
         attempt("stop current stack", stop_current)
+        if not checks.get("stop current stack", False):
+            errors.append(
+                "rollback stopped before restoring state because the current stack "
+                "could not be stopped; recovery files retained"
+            )
+            return finish()
 
     def restore_env() -> None:
         host_env = manifest.get("host_env") or {}
@@ -3039,35 +3085,7 @@ def rollback_transaction(
 
         attempt("verify previous stack stopped", verify_stopped)
 
-    ok = bool(checks) and all(checks.values()) and not errors
-    result: dict[str, Any] = {
-        "ok": ok,
-        "errors": errors,
-        "checks": checks,
-        "recovery_path": None,
-    }
-    if ok:
-        shutil.rmtree(tx.directory, ignore_errors=True)
-        _transaction_cleanup(project)
-    else:
-        os.chmod(tx.directory, 0o700)
-        atomic_write(
-            tx.directory / "rollback-result.json",
-            json.dumps(
-                {
-                    "ok": False,
-                    "errors": errors,
-                    "checks": checks,
-                    "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                },
-                indent=2,
-                sort_keys=True,
-            )
-            + "\n",
-            mode=0o600,
-        )
-        result["recovery_path"] = str(tx.directory)
-    return result
+    return finish()
 
 
 def rollback_error_suffix(result: dict[str, Any]) -> str:
@@ -3525,9 +3543,7 @@ def create_archive(
 
     project.backups_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(project.backups_dir, 0o700)
-    image = image_ref or current_image_ref(project)
-    if not image:
-        raise ShelfBoxError("cannot determine the Hermes image from .env")
+    image = validated_current_image_ref(project, image_ref or None)
     if not _image_present(project, image):
         _pull_image(project, image)
     volume = project_volume_name(project)
@@ -3553,6 +3569,8 @@ def create_archive(
             "docker",
             "run",
             "--rm",
+            "--network",
+            "none",
             "--entrypoint",
             "tar",
             "-v",
@@ -3722,9 +3740,7 @@ def _load_staged_volume_data(
     project: Project, staged: Path, manifest: dict[str, Any]
 ) -> None:
     del manifest
-    image = current_image_ref(project)
-    if not image:
-        raise ShelfBoxError("cannot determine the Hermes image from .env")
+    image = validated_current_image_ref(project)
     volume = project_volume_name(project)
     with tempfile.TemporaryDirectory(prefix="shelfbox-restore-") as tmp:
         os.chmod(tmp, 0o700)
@@ -3784,6 +3800,7 @@ def run_backup(
         raise ShelfBoxError(f"missing compose file: {project.compose_file}")
     with mutation_lock(project, "backup"):
         require_disk_space(project, "backup")
+        validated_current_image_ref(project)
         was_running = bool(container_details(project)["running"])
         if was_running:
             stop_service(project)
@@ -3829,7 +3846,7 @@ def run_restore(project: Project, archive: Path) -> dict[str, Any]:
     with staged_archive(archive) as (staged, manifest):
         with mutation_lock(project, "restore"):
             require_disk_space(project, "restore")
-            probe_hermes_image(project, current_image_ref(project))
+            probe_hermes_image(project, validated_current_image_ref(project))
             tx = begin_transaction(project, "restore")
             tx.stack_touched = True
             safety: Path | None = None
@@ -4740,7 +4757,7 @@ def set_provider(
                 "basic auth is local-only; switch to local first with ./shelfbox remote local"
             )
         previous_provider = expected_provider(project)
-        probe_hermes_image(project, current_image_ref(project))
+        probe_hermes_image(project, validated_current_image_ref(project))
         tx = begin_transaction(project, f"provider-{provider}")
         try:
             was_running = bool((tx.manifest.get("service") or {}).get("hermes_running"))
@@ -5145,7 +5162,7 @@ def apply_remote_caddy(
 
     with mutation_lock(project, "remote caddy"):
         old_mode = remote_mode(project)
-        probe_hermes_image(project, current_image_ref(project))
+        probe_hermes_image(project, validated_current_image_ref(project))
         old_tailscale_volume = (
             compose_volume_name(project, "tailscale-state")
             if old_mode == "tailscale"
@@ -5286,7 +5303,7 @@ def apply_remote_tailscale(
     _require_real_provider(project, public_url)
     with mutation_lock(project, "remote tailscale"):
         old_mode = remote_mode(project)
-        probe_hermes_image(project, current_image_ref(project))
+        probe_hermes_image(project, validated_current_image_ref(project))
         tailscale_volume_for_rollback = (
             compose_volume_name(project, "tailscale-state")
             if old_mode == "tailscale"
@@ -5372,7 +5389,7 @@ def apply_remote_tailscale(
 def apply_remote_local(project: Project) -> dict[str, Any]:
     with mutation_lock(project, "remote local"):
         old_mode = remote_mode(project)
-        probe_hermes_image(project, current_image_ref(project))
+        probe_hermes_image(project, validated_current_image_ref(project))
         old_tailscale_volume = (
             compose_volume_name(project, "tailscale-state")
             if old_mode == "tailscale"
@@ -6440,67 +6457,75 @@ def doctor(project: Project, *, quiet: bool = False) -> list[Check]:
     if not shutil.which("docker"):
         results.append(Check("docker engine", False, "docker is not installed"))
     else:
-        version = docker(
-            project, "version", "--format", "{{.Server.Version}}", timeout=30
-        )
-        if version.returncode != 0:
-            results.append(
-                Check(
-                    "docker engine",
-                    False,
-                    "cannot query Docker Engine; is the daemon running and accessible?",
-                )
+        try:
+            version = docker(
+                project, "version", "--format", "{{.Server.Version}}", timeout=30
             )
+        except ShelfBoxError as exc:
+            results.append(Check("docker engine", False, str(exc)))
         else:
-            raw = _decode(version.stdout).strip()
-            parsed = parse_version(raw)
-            if parsed is None:
-                results.append(
-                    Check("docker engine", False, f"cannot parse Docker version {raw!r}")
-                )
-            elif parsed < MIN_DOCKER_VERSION:
+            if version.returncode != 0:
                 results.append(
                     Check(
                         "docker engine",
                         False,
-                        f"{raw} is older than required "
-                        f"{format_version(MIN_DOCKER_VERSION)}",
+                        "cannot query Docker Engine; is the daemon running and accessible?",
                     )
                 )
             else:
-                results.append(Check("docker engine", True, raw))
+                raw = _decode(version.stdout).strip()
+                parsed = parse_version(raw)
+                if parsed is None:
+                    results.append(
+                        Check("docker engine", False, f"cannot parse Docker version {raw!r}")
+                    )
+                elif parsed < MIN_DOCKER_VERSION:
+                    results.append(
+                        Check(
+                            "docker engine",
+                            False,
+                            f"{raw} is older than required "
+                            f"{format_version(MIN_DOCKER_VERSION)}",
+                        )
+                    )
+                else:
+                    results.append(Check("docker engine", True, raw))
 
-        compose_version = compose(project, "version", "--short", timeout=30)
-        if compose_version.returncode != 0:
-            results.append(
-                Check(
-                    "docker compose",
-                    False,
-                    f"Compose v{format_version(MIN_COMPOSE_VERSION)} or newer is not available",
-                )
-            )
+        try:
+            compose_version = compose(project, "version", "--short", timeout=30)
+        except ShelfBoxError as exc:
+            results.append(Check("docker compose", False, str(exc)))
         else:
-            raw = _decode(compose_version.stdout).strip()
-            parsed = parse_version(raw)
-            if parsed is None:
+            if compose_version.returncode != 0:
                 results.append(
                     Check(
                         "docker compose",
                         False,
-                        f"cannot parse Docker Compose version {raw!r}",
-                    )
-                )
-            elif parsed < MIN_COMPOSE_VERSION:
-                results.append(
-                    Check(
-                        "docker compose",
-                        False,
-                        f"{raw} is older than required "
-                        f"v{format_version(MIN_COMPOSE_VERSION)}",
+                        f"Compose v{format_version(MIN_COMPOSE_VERSION)} or newer is not available",
                     )
                 )
             else:
-                results.append(Check("docker compose", True, raw))
+                raw = _decode(compose_version.stdout).strip()
+                parsed = parse_version(raw)
+                if parsed is None:
+                    results.append(
+                        Check(
+                            "docker compose",
+                            False,
+                            f"cannot parse Docker Compose version {raw!r}",
+                        )
+                    )
+                elif parsed < MIN_COMPOSE_VERSION:
+                    results.append(
+                        Check(
+                            "docker compose",
+                            False,
+                            f"{raw} is older than required "
+                            f"v{format_version(MIN_COMPOSE_VERSION)}",
+                        )
+                    )
+                else:
+                    results.append(Check("docker compose", True, raw))
 
     state: dict[str, Any] | None = None
     state_error: str | None = None
@@ -6511,16 +6536,34 @@ def doctor(project: Project, *, quiet: bool = False) -> list[Check]:
             state_error = str(exc)
     else:
         state_error = "docker is not installed"
-    results.extend(remote_access_checks(project, state, state_error))
+    try:
+        results.extend(remote_access_checks(project, state, state_error))
+    except ShelfBoxError as exc:
+        results.append(Check("remote access", False, str(exc)))
 
-    details = container_details(project)
+    container_inspection_error = ""
+    try:
+        details = container_details(project)
+    except ShelfBoxError as exc:
+        container_inspection_error = str(exc)
+        details = {
+            "id": None,
+            "running": False,
+            "status": "missing",
+            "health": "",
+            "restarts": None,
+        }
     results.append(
         Check(
             "gateway container",
             bool(details["running"]),
             "running"
             if details["running"]
-            else f"not running (state {details['status']}); start it with: ./shelfbox start",
+            else (
+                f"cannot inspect container: {container_inspection_error}"
+                if container_inspection_error
+                else f"not running (state {details['status']}); start it with: ./shelfbox start"
+            ),
         )
     )
     if details["running"]:
@@ -6608,10 +6651,15 @@ def doctor(project: Project, *, quiet: bool = False) -> list[Check]:
 
         results.extend(runtime_checks_once(project))
     else:
-        detail = "service not running"
-        diagnosis = stopped_container_diagnosis(project, details)
-        if diagnosis:
-            detail += "; " + diagnosis
+        detail = (
+            f"cannot inspect container: {container_inspection_error}"
+            if container_inspection_error
+            else "service not running"
+        )
+        if not container_inspection_error:
+            diagnosis = stopped_container_diagnosis(project, details)
+            if diagnosis:
+                detail += "; " + diagnosis
         results.append(Check("webapp health", False, detail))
 
     backups_dir = project.backups_dir
@@ -8226,9 +8274,21 @@ def _diagnostic_sanitize(value: Any, key: str = "") -> Any:
         "authkey",
         "auth_key",
         "token",
+        "access_token",
+        "refresh_token",
+        "api_key",
+        "apikey",
     } or any(
         token in lowered_key
-        for token in ("secret", "password", "authkey", "auth_key", "token")
+        for token in (
+            "secret",
+            "password",
+            "authkey",
+            "auth_key",
+            "token",
+            "api_key",
+            "apikey",
+        )
     ):
         if not isinstance(value, (dict, list)):
             return "[REDACTED]"

@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -54,6 +55,140 @@ def make_project(root: Path) -> sb.Project:
     )
     os.chmod(project.env_file, 0o600)
     return project
+
+
+class InstallScriptTests(unittest.TestCase):
+    def test_install_script_forwards_without_options_under_bin_bash(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name)
+            install_dir = root / "install"
+            install_dir.mkdir()
+            for name in (".env.example", "compose.yaml", "VERSION", "install.sh"):
+                shutil.copy2(PROJECT_ROOT / name, install_dir / name)
+            os.chmod(install_dir / "install.sh", 0o755)
+            (install_dir / "shelfbox").write_text(
+                "#!/bin/sh\n"
+                "set -eu\n"
+                "printf '%s\\n' \"$@\" > \"$(dirname \"$0\")/called.txt\"\n",
+                encoding="utf-8",
+            )
+            os.chmod(install_dir / "shelfbox", 0o755)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            (bin_dir / "docker").write_text(
+                "#!/bin/sh\n"
+                "set -eu\n"
+                "case \"${1:-}\" in\n"
+                "  info) exit 0 ;;\n"
+                "  version) printf '%s\\n' 29.10.2; exit 0 ;;\n"
+                "  compose)\n"
+                "    case \"${2:-}\" in version) printf '%s\\n' 2.24.0; exit 0 ;; esac ;;\n"
+                "esac\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            os.chmod(bin_dir / "docker", 0o755)
+            (bin_dir / "curl").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(bin_dir / "curl", 0o755)
+            env = os.environ.copy()
+            env["PATH"] = f"{bin_dir}:{env.get('PATH', '')}"
+            proc = subprocess.run(
+                ["/bin/bash", str(install_dir / "install.sh")],
+                cwd=str(install_dir),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            called = (install_dir / "called.txt").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(called, ["install"])
+
+
+class ImageValidationTests(unittest.TestCase):
+    def test_configured_image_requires_digest_pin(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            project = make_project(Path(tmp_name))
+            with mock.patch.object(
+                sb, "env_get", return_value="caddy:latest"
+            ):
+                with self.assertRaises(sb.ShelfBoxError) as caught:
+                    sb.configured_image(project, "SHELBOX_CADDY_IMAGE", sb.CADDY_IMAGE)
+            self.assertIn("pinned by tag and digest", str(caught.exception))
+
+    def test_backup_refuses_unpinned_hermes_image_before_stopping(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            project = make_project(Path(tmp_name))
+            project.env_file.write_text(
+                "HERMES_IMAGE=custom/hermes:latest\nHERMES_WEBAPP_PORT=9120\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(sb, "container_details") as details, mock.patch.object(
+                sb, "stop_service"
+            ) as stop:
+                with self.assertRaises(sb.ShelfBoxError) as caught:
+                    sb.run_backup(project)
+            self.assertIn("invalid image reference", str(caught.exception))
+            details.assert_not_called()
+            stop.assert_not_called()
+
+    def test_hermes_volume_command_rejects_unpinned_image(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            project = make_project(Path(tmp_name))
+            project.env_file.write_text(
+                "HERMES_IMAGE=nousresearch/hermes-agent:v1.1.2\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(sb.ShelfBoxError) as caught:
+                sb._hermes_volume_command(project, ["hermes", "--version"])
+            self.assertIn("invalid image reference", str(caught.exception))
+
+
+class DoctorResilienceTests(unittest.TestCase):
+    def test_doctor_returns_failed_checks_when_compose_and_container_inspect_fail(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            project = make_project(Path(tmp_name))
+            with mock.patch.object(sb, "product_version", return_value="0.1.0"), \
+                    mock.patch.object(sb, "hardening_problems", return_value=[]), \
+                    mock.patch.object(
+                        sb.shutil, "disk_usage", return_value=mock.Mock(free=50 * 1024**3)
+                    ), \
+                    mock.patch.object(
+                        sb.shutil, "which", return_value="/usr/bin/docker"
+                    ), \
+                    mock.patch.object(
+                        sb,
+                        "docker",
+                        return_value=subprocess.CompletedProcess(
+                            ["docker"], 0, b"29.10.2\n", b""
+                        ),
+                    ), \
+                    mock.patch.object(
+                        sb, "compose", side_effect=sb.ShelfBoxError("docker not found")
+                    ), \
+                    mock.patch.object(
+                        sb,
+                        "hermes_config_state",
+                        side_effect=sb.ShelfBoxError("config unavailable"),
+                    ), \
+                    mock.patch.object(
+                        sb, "remote_access_checks", return_value=[]
+                    ), \
+                    mock.patch.object(
+                        sb,
+                        "container_details",
+                        side_effect=sb.ShelfBoxError("docker not found"),
+                    ):
+                checks = sb.doctor(project)
+            by_name = {item.name: item for item in checks}
+            self.assertFalse(by_name["docker compose"].ok)
+            self.assertIn("docker not found", by_name["docker compose"].detail)
+            self.assertFalse(by_name["gateway container"].ok)
+            self.assertIn("cannot inspect container", by_name["gateway container"].detail)
+            self.assertFalse(by_name["webapp health"].ok)
 
 
 class DiskPreflightTests(unittest.TestCase):

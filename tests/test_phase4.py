@@ -365,6 +365,8 @@ class RedactionAndBackupVisibilityTests(unittest.TestCase):
                 "tskey-auth-abcdef123456",
                 "-----BEGIN " + "PRIVATE KEY-----abc-----END " + "PRIVATE KEY-----",
                 '"password": "hunter2"',
+                '{"token": "json-token-value"}',
+                '{"api_key": "json-api-key-value", "access_token": "json-access-value"}',
                 "client_secret: yaml-secret",
                 "https://user:url-secret@example.com/path",
             ]
@@ -377,6 +379,9 @@ class RedactionAndBackupVisibilityTests(unittest.TestCase):
             "tskey-auth-abcdef123456",
             "BEGIN PRIVATE KEY",
             "hunter2",
+            "json-token-value",
+            "json-api-key-value",
+            "json-access-value",
             "yaml-secret",
             "url-secret",
         ):

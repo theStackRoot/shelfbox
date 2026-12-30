@@ -2,25 +2,7 @@
 
 All notable changes to Shelfbox are documented in this file. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and Shelfbox uses semantic versioning for its own release, independent of the pinned Hermes Agent image.
 
-## [Unreleased]
-
-### Added
-
-- `get.sh` one-command release bootstrapper for Linux and macOS: downloads the latest stable GitHub release, verifies SHA-256 and archive members, supports pinned versions and install directories, optional `gh attestation verify`, and upgrades existing installations through `release upgrade`.
-- macOS Docker Desktop support for local loopback deployments, with Docker Desktop CLI path handling and Linux-host requirement retained for Tailscale remote profiles.
-- `./shelfbox monitor` for scheduled health monitoring with state-change notifications, owner-only state under `.shelbox/monitor-state.json`, and an optional executable `hooks/notify.sh` alert hook.
-- User-level systemd timer examples for monitoring alongside backups, plus production monitoring, alert, and production-readiness documentation.
-
-### Changed
-
-- Backup, restore, and Hermes image update commands refuse before changing service state when less than 2 GiB of disk space remains.
-- Pre-update and pre-restore safety archives keep the newest three per kind instead of accumulating without bound.
-- `doctor` validates the latest backup checksum sidecar format; full digest verification remains part of restore.
-- Release upgrade metadata must hash every managed archive file and rejects missing or extra hashes.
-- Unit tests that need the Docker Compose CLI skip cleanly when Docker is unavailable, allowing the macOS platform-independent unit suite to run in CI.
-- CI can be run manually with `workflow_dispatch`; added actionlint workflow, Dependabot for GitHub Actions, and a pull-request checklist.
-
-## [0.1.0] - 2026-12-29
+## [0.1.0] - 2026-12-30
 
 ### Added
 
@@ -42,6 +24,10 @@ All notable changes to Shelfbox are documented in this file. The format follows 
 - Verified Shelfbox release upgrade command with managed-file modification checks, atomic replacement, reconciliation, and rollback preserving `.env`, data volume, and Hermes pin.
 - Machine-readable `status --json` and `doctor --json` (schema v1), local redacted diagnostics bundles with opt-in logs, and secret redaction on error/diagnostic output.
 - Support documentation for diagnostics, release verification/rollback, scheduler recipes, single-owner OIDC guidance, and recovery runbooks.
+- `get.sh` one-command release bootstrapper for Linux and macOS: downloads the latest stable GitHub release, verifies SHA-256 and archive members, supports pinned versions and install directories, optional `gh attestation verify`, and upgrades existing installations through `release upgrade`.
+- macOS Docker Desktop support for local loopback deployments, with Docker Desktop CLI path handling and Linux-host requirement retained for Tailscale remote profiles.
+- `./shelfbox monitor` for scheduled health monitoring with state-change notifications, owner-only state under `.shelbox/monitor-state.json`, and an optional executable `hooks/notify.sh` alert hook.
+- User-level systemd timer examples for monitoring alongside backups, plus production monitoring, alert, and production-readiness documentation.
 
 ### Changed
 
@@ -49,6 +35,12 @@ All notable changes to Shelfbox are documented in this file. The format follows 
 - Removed internal project phase labels and pre-release naming from user-facing documentation and installer help.
 - `.env.example` documents the deployment state version and uses the tested digest-pinned Hermes `v1.1.2` default.
 - `backups/`, `.shelbox/`, diagnostics output, runtime lock/manifest files, and `dist/` remain ignored by git.
+- Backup, restore, and Hermes image update commands refuse before changing service state when less than 2 GiB of disk space remains.
+- Pre-update and pre-restore safety archives keep the newest three per kind instead of accumulating without bound.
+- `doctor` validates the latest backup checksum sidecar format; full digest verification remains part of restore.
+- Release upgrade metadata must hash every managed archive file and rejects missing or extra hashes.
+- Unit tests that need the Docker Compose CLI skip cleanly when Docker is unavailable, allowing the macOS platform-independent unit suite to run in CI.
+- CI can be run manually with `workflow_dispatch`; added actionlint workflow, Dependabot for GitHub Actions, and a pull-request checklist.
 
 ### Notes
 
