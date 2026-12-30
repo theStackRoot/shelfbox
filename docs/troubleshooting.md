@@ -43,7 +43,7 @@ Do not paste `.env`, backups, data-volume files, private keys, auth keys, or raw
 - Self-hosted OIDC fails discovery or callback: confirm HTTPS issuer URL, client ID, client secret status, scopes include `openid`, and callback is `$SHELBOX_PUBLIC_URL/auth/callback`.
 - Self-hosted OIDC admits another user: restrict the IdP application to the owner account. Hermes is single-owner and every signed-in account has owner control.
 - Nous registration fails: authenticate the volume with Nous Portal first (`hermes auth add nous`), then rerun `provider set nous --public-url ...`.
-- Restart Hermes after auth changes if login does not reflect them: `./shelfbox restart`.
+- Restart Shelfbox after auth changes if login does not reflect them: `./shelfbox restart` restarts Hermes and the active edge service.
 
 ## Caddy HTTPS problems
 

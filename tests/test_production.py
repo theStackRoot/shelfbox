@@ -176,6 +176,97 @@ class ImageValidationTests(unittest.TestCase):
             self.assertIn("invalid image reference", str(caught.exception))
 
 
+class LifecycleServiceCoverageTests(unittest.TestCase):
+    SERVICES = {
+        "local": ("hermes",),
+        "caddy": ("hermes", "caddy"),
+        "tailscale": ("hermes", "tailscale"),
+    }
+
+    def _project(self, root: Path, mode: str) -> sb.Project:
+        project = make_project(root)
+        extra = f"SHELBOX_REMOTE_MODE={mode}\n"
+        if mode == "caddy":
+            extra += "COMPOSE_FILE=compose.yaml:compose.caddy.yaml\n"
+        elif mode == "tailscale":
+            extra += "COMPOSE_FILE=compose.yaml:compose.tailscale.yaml\n"
+        project.env_file.write_text(
+            project.env_file.read_text(encoding="utf-8") + extra,
+            encoding="utf-8",
+        )
+        return project
+
+    def test_stop_service_stops_every_active_profile_service(self):
+        for mode, expected in self.SERVICES.items():
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp_name:
+                project = self._project(Path(tmp_name), mode)
+                with mock.patch.object(
+                    sb, "compose", return_value=subprocess.CompletedProcess(
+                        ["docker"], 0, b"", b""
+                    )
+                ) as compose, mock.patch.object(
+                    sb, "container_details", return_value={"running": False}
+                ), mock.patch.object(
+                    sb, "service_container_details", return_value={"running": False}
+                ):
+                    sb.stop_service(project)
+                self.assertEqual(compose.call_args.args[1:], ("stop", *expected))
+
+    def test_stop_service_reports_edge_service_that_stays_running(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            project = self._project(Path(tmp_name), "caddy")
+            with mock.patch.object(
+                sb, "compose", return_value=subprocess.CompletedProcess(
+                    ["docker"], 0, b"", b""
+                )
+            ), mock.patch.object(
+                sb, "container_details", return_value={"running": False}
+            ), mock.patch.object(
+                sb, "service_container_details", return_value={"running": True}
+            ), mock.patch.object(sb.time, "monotonic", return_value=100.0):
+                with self.assertRaises(sb.ShelfBoxError) as caught:
+                    sb.stop_service(project, timeout=0)
+            self.assertIn("caddy", str(caught.exception))
+
+    def test_cmd_stop_reports_every_active_profile_service(self):
+        for mode, expected in self.SERVICES.items():
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp_name:
+                project = self._project(Path(tmp_name), mode)
+                output = io.StringIO()
+                with mock.patch.object(sb, "stop_service") as stop, \
+                        contextlib.redirect_stdout(output):
+                    code = sb.cmd_stop(project, argparse.Namespace())
+                self.assertEqual(code, 0)
+                stop.assert_called_once_with(project)
+                for service in expected:
+                    self.assertIn(service, output.getvalue())
+
+    def test_cmd_restart_restarts_and_checks_every_active_profile_service(self):
+        for mode, expected in self.SERVICES.items():
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp_name:
+                project = self._project(Path(tmp_name), mode)
+                output = io.StringIO()
+                with mock.patch.object(
+                    sb,
+                    "compose",
+                    return_value=subprocess.CompletedProcess(["docker"], 0, b"", b""),
+                ) as compose, mock.patch.object(
+                    sb,
+                    "verify_runtime",
+                    return_value=[sb.Check("webapp health", True, "ok")],
+                ), mock.patch.object(sb, "wait_service_running") as wait, \
+                        contextlib.redirect_stdout(output):
+                    code = sb.cmd_restart(project, argparse.Namespace())
+                self.assertEqual(code, 0)
+                self.assertEqual(compose.call_args.args[1:], ("restart", *expected))
+                self.assertEqual(
+                    [call.args[1] for call in wait.call_args_list],
+                    list(expected[1:]),
+                )
+                for service in expected:
+                    self.assertIn(service, output.getvalue())
+
+
 class DoctorResilienceTests(unittest.TestCase):
     def test_doctor_returns_failed_checks_when_compose_and_container_inspect_fail(self):
         with tempfile.TemporaryDirectory() as tmp_name:
