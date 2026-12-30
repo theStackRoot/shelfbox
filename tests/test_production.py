@@ -191,6 +191,66 @@ class DoctorResilienceTests(unittest.TestCase):
             self.assertFalse(by_name["webapp health"].ok)
 
 
+    def test_doctor_reports_unreadable_compose_without_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            project = make_project(Path(tmp_name))
+            project.env_file.write_text(
+                "SHELBOX_STATE_VERSION=1\nSHELBOX_REMOTE_MODE=local\n",
+                encoding="utf-8",
+            )
+            project.compose_file.write_bytes(b"\xff\xfe")
+            with mock.patch.object(sb, "product_version", return_value="0.1.0"), \
+                    mock.patch.object(sb, "hardening_problems", return_value=[]), \
+                    mock.patch.object(
+                        sb.shutil, "disk_usage", return_value=mock.Mock(free=50 * 1024**3)
+                    ), \
+                    mock.patch.object(sb.shutil, "which", return_value=None), \
+                    mock.patch.object(sb, "remote_access_checks", return_value=[]), \
+                    mock.patch.object(
+                        sb,
+                        "container_details",
+                        return_value={
+                            "running": False,
+                            "status": "exited",
+                            "health": "",
+                            "id": None,
+                            "restarts": 0,
+                        },
+                    ), \
+                    mock.patch.object(sb, "stopped_container_diagnosis", return_value=""):
+                checks = sb.doctor(project)
+            by_name = {item.name: item for item in checks}
+            self.assertFalse(by_name["image pin"].ok)
+            self.assertIn("cannot read", by_name["image pin"].detail)
+
+    def test_status_and_json_report_unreadable_compose_without_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            project = make_project(Path(tmp_name))
+            project.env_file.write_text(
+                "SHELBOX_STATE_VERSION=1\nSHELBOX_REMOTE_MODE=local\n",
+                encoding="utf-8",
+            )
+            project.compose_file.write_bytes(b"\xff\xfe")
+            output = io.StringIO()
+            with mock.patch.object(
+                sb,
+                "container_details",
+                return_value={"status": "unknown", "health": "", "running": False},
+            ), mock.patch.object(sb.shutil, "which", return_value=None), \
+                    mock.patch.object(
+                        sb, "project_volume_name", return_value="shelfbox_hermes-data"
+                    ), mock.patch.object(sb, "http_get", return_value=(0, "no answer")):
+                with contextlib.redirect_stdout(output):
+                    code = sb.status(project)
+                data = sb.status_json_data(project)
+            self.assertEqual(code, 0)
+            self.assertIn("cannot read", output.getvalue())
+            self.assertIn("image pin", output.getvalue())
+            self.assertFalse(data["image_pin_valid"])
+            self.assertIsNone(data["image_pin"])
+            self.assertIn("cannot read", data["image_pin_error"])
+
+
 class DiskPreflightTests(unittest.TestCase):
     def test_backup_refuses_low_disk_before_stopping_service(self):
         with tempfile.TemporaryDirectory() as tmp_name:
