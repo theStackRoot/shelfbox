@@ -150,7 +150,7 @@ preflight() {
     compose_files=$(env_value "$ENV_FILE" COMPOSE_FILE || true)
     if [ -n "$compose_files" ]; then
       IFS=':' read -r -a compose_files_list <<<"$compose_files"
-      for file in "${compose_files_list[@]}"; do
+      for file in ${compose_files_list[@]+"${compose_files_list[@]}"}; do
         [ -n "$file" ] || continue
         [ -f "$file" ] || [ -f "$SCRIPT_DIR/$file" ] || die "Missing compose file '$file' referenced by COMPOSE_FILE in .env."
       done
@@ -235,6 +235,6 @@ preflight
 
 cd "$SCRIPT_DIR"
 if [ -x "$SCRIPT_DIR/shelfbox" ]; then
-  exec "$SCRIPT_DIR/shelfbox" install "${INSTALL_ARGS[@]}"
+  exec "$SCRIPT_DIR/shelfbox" install ${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"}
 fi
-exec python3 "$SCRIPT_DIR/shelfbox" install "${INSTALL_ARGS[@]}"
+exec python3 "$SCRIPT_DIR/shelfbox" install ${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"}

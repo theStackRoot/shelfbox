@@ -270,9 +270,25 @@ def scan_for_secrets(files: dict[str, bytes]) -> None:
                 raise ReleaseError(f"possible {label} found in release input {name}")
 
 
+def tracked_files(root: Path, pathspecs: list[str]) -> list[str]:
+    proc = run(["git", "ls-files", "-z", "--", *pathspecs], cwd=root)
+    result: list[str] = []
+    for raw in proc.stdout.split(b"\0"):
+        if not raw:
+            continue
+        try:
+            result.append(raw.decode("utf-8"))
+        except UnicodeDecodeError as exc:
+            raise ReleaseError("tracked release path is not valid UTF-8") from exc
+    return result
+
+
 def archive_files(root: Path) -> list[tuple[str, Path]]:
     entries: list[tuple[str, Path]] = []
+    tracked_root = set(tracked_files(root, list(INCLUDE_FILES)))
     for relative in INCLUDE_FILES:
+        if relative not in tracked_root:
+            raise ReleaseError(f"required release file is not tracked by git: {relative}")
         path = root / relative
         if path.is_symlink():
             raise ReleaseError(f"release input must not be a symlink: {relative}")
@@ -281,13 +297,29 @@ def archive_files(root: Path) -> list[tuple[str, Path]]:
         entries.append((relative, path))
     for directory in INCLUDE_DIRS:
         base = root / directory
+        if base.is_symlink():
+            raise ReleaseError(f"release input directory must not be a symlink: {directory}")
         if not base.is_dir():
             raise ReleaseError(f"required release directory is missing: {directory}")
-        for path in sorted(base.rglob("*")):
+        for relative in sorted(tracked_files(root, [directory])):
+            parts = relative.split("/")
+            if (
+                not relative.startswith(directory + "/")
+                or relative.startswith("/")
+                or ".." in parts
+            ):
+                raise ReleaseError(f"tracked release path is unsafe: {relative}")
+            path = root / relative
+            current = base
+            for part in parts[1:-1]:
+                current = current / part
+                if current.is_symlink():
+                    raise ReleaseError(f"release input must not contain symlinks: {current}")
             if path.is_symlink():
-                raise ReleaseError(f"release input must not contain symlinks: {path}")
-            if path.is_file():
-                entries.append((path.relative_to(root).as_posix(), path))
+                raise ReleaseError(f"release input must not contain symlinks: {relative}")
+            if not path.is_file():
+                raise ReleaseError(f"tracked release file is missing: {relative}")
+            entries.append((relative, path))
     entries.sort(key=lambda item: item[0])
     return entries
 

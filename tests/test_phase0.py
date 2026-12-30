@@ -486,6 +486,39 @@ class ReleaseBuilderTests(unittest.TestCase):
             second = rb.build_release(root, root / "dist", run_tests=False)
             self.assertEqual(second["sha256"], first["sha256"])
 
+    def test_release_archive_uses_tracked_docs_only_and_rejects_symlink_docs(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            root = Path(tmp_name) / "repo"
+            version = make_release_repo(root)
+            exclude = root / ".git" / "info" / "exclude"
+            exclude.write_text(
+                exclude.read_text(encoding="utf-8") + "docs/ignored.secret\n",
+                encoding="utf-8",
+            )
+            (root / "docs" / "ignored.secret").write_text(
+                "SECRET=not-in-release\n", encoding="utf-8"
+            )
+            result = rb.build_release(root, root / "dist", run_tests=False)
+            with tarfile.open(result["archive"], "r:gz") as tar:
+                names = {item.name for item in tar.getmembers()}
+            prefix = f"shelfbox-v{version}"
+            self.assertNotIn(f"{prefix}/docs/ignored.secret", names)
+            metadata = json.loads(
+                (root / "dist" / f"shelfbox-v{version}.release.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertNotIn("docs/ignored.secret", metadata["files"])
+
+            outside = Path(tmp_name) / "outside-docs"
+            outside.mkdir()
+            (outside / "other.md").write_text("outside\n", encoding="utf-8")
+            shutil.rmtree(root / "docs")
+            (root / "docs").symlink_to(outside, target_is_directory=True)
+            with self.assertRaises(rb.ReleaseError) as caught:
+                rb.archive_files(root)
+            self.assertIn("directory must not be a symlink", str(caught.exception))
+
     def test_release_build_rejects_dirty_tree_missing_tag_and_secret(self):
         with tempfile.TemporaryDirectory() as tmp_name:
             root = Path(tmp_name) / "repo"

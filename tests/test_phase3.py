@@ -347,6 +347,38 @@ class TransactionTests(unittest.TestCase):
             wait.assert_called_once()
             verify.assert_called_once()
 
+    def test_rollback_stops_before_restore_when_current_stack_cannot_stop(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            project = make_project(Path(tmp_name))
+            snapshot = hermes_snapshot()
+            patches = self._patch_begin(snapshot)
+            with contextlib.ExitStack() as stack:
+                for patcher in patches:
+                    stack.enter_context(patcher)
+                stack.enter_context(
+                    mock.patch.object(
+                        sb,
+                        "compose",
+                        return_value=ok_proc(returncode=1),
+                    )
+                )
+                restore = stack.enter_context(
+                    mock.patch.object(sb, "hermes_restore_volume")
+                )
+                start = stack.enter_context(mock.patch.object(sb, "start_service"))
+                tx = sb.begin_transaction(project, "test-stop-failure")
+                tx.stack_touched = True
+                project.env_file.write_text("CHANGED=1\n", encoding="utf-8")
+                result = sb.rollback_transaction(project, tx)
+            self.assertFalse(result["ok"])
+            self.assertFalse(result["checks"]["stop current stack"])
+            self.assertIsNotNone(result["recovery_path"])
+            self.assertTrue(Path(result["recovery_path"]).is_dir())
+            self.assertIn("could not be stopped", " ".join(result["errors"]))
+            restore.assert_not_called()
+            start.assert_not_called()
+            self.assertEqual(project.env_file.read_text(encoding="utf-8"), "CHANGED=1\n")
+
     def test_provider_failure_restarts_previous_stack_and_reports_verified_rollback(self):
         with tempfile.TemporaryDirectory() as tmp_name:
             project = make_project(Path(tmp_name))
