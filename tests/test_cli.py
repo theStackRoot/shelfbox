@@ -132,6 +132,8 @@ class RefAndUpdateSelectionTests(unittest.TestCase):
             sb.parse_ref("nousresearch/hermes-agent:stable")
         with self.assertRaises(sb.ShelfBoxError):
             sb.parse_ref("someone/hermes-agent@sha256:" + "a" * 64)
+        with self.assertRaises(sb.ShelfBoxError):
+            sb.parse_ref("nousresearch/hermes-agent@sha256:" + "a" * 64)
 
     def test_select_latest_stable_filters_moving_prerelease_and_desktop(self):
         payload = {
