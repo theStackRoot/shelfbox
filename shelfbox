@@ -5921,7 +5921,7 @@ def semantic_compose_problems(
     return problems
 
 
-def remote_mode_config_problems(project: Project, state: dict[str, Any], mode: str) -> list[str]:
+def remote_mode_config_problems(project: Project, state: dict[str, Any] | None, mode: str) -> list[str]:
     problems: list[str] = []
     actual_compose = (env_get(project, "COMPOSE_FILE") or "").strip()
     expected_files = {
@@ -6299,28 +6299,6 @@ def remote_access_checks(
         else:
             results.append(Check("trusted proxies", True, "none (local)"))
 
-        mode_problems = remote_mode_config_problems(project, state, mode)
-        if mode_problems:
-            results.append(Check("remote mode", False, "; ".join(mode_problems)))
-        elif mode == "caddy":
-            results.append(
-                Check(
-                    "remote mode",
-                    True,
-                    f"caddy HTTPS profile active for {env_get(project, 'SHELBOX_CADDY_DOMAIN') or ''}",
-                )
-            )
-        elif mode == "tailscale":
-            results.append(
-                Check(
-                    "remote mode",
-                    True,
-                    "Tailscale Serve tailnet profile active (TUN capabilities enabled)",
-                )
-            )
-        else:
-            results.append(Check("remote mode", True, "local loopback default"))
-
         permission_problems = remote_file_permission_problems(project)
         config_mode = state.get("config_mode")
         env_mode = state.get("env_mode")
@@ -6346,6 +6324,31 @@ def remote_access_checks(
                     "private owner-only config/state files",
                 )
             )
+
+    try:
+        mode_problems = remote_mode_config_problems(project, state, mode)
+    except ShelfBoxError as exc:
+        mode_problems = [str(exc)]
+    if mode_problems:
+        results.append(Check("remote mode", False, "; ".join(mode_problems)))
+    elif mode == "caddy":
+        results.append(
+            Check(
+                "remote mode",
+                True,
+                f"caddy HTTPS profile active for {env_get(project, 'SHELBOX_CADDY_DOMAIN') or ''}",
+            )
+        )
+    elif mode == "tailscale":
+        results.append(
+            Check(
+                "remote mode",
+                True,
+                "Tailscale Serve tailnet profile active (TUN capabilities enabled)",
+            )
+        )
+    else:
+        results.append(Check("remote mode", True, "local loopback default"))
 
     try:
         listener_problems = public_listener_problems(project, mode)

@@ -1222,6 +1222,30 @@ class ListenerAndDoctorTests(unittest.TestCase):
             self.assertFalse(checks["trusted proxies"].ok)
             self.assertFalse(checks["webapp public URL"].ok)
 
+    def test_remote_access_checks_include_remote_mode_without_hermes_state(self):
+        with tempfile.TemporaryDirectory() as tmp_name:
+            project = make_project(
+                Path(tmp_name),
+                "SHELBOX_REMOTE_MODE=caddy\n"
+                "COMPOSE_FILE=compose.yaml:compose.caddy.yaml\n",
+            )
+            with mock.patch.object(
+                sb, "remote_mode_config_problems", return_value=["caddy not running"]
+            ) as mode_problems, mock.patch.object(
+                sb, "public_listener_problems", return_value=[]
+            ):
+                checks = {
+                    item.name: item
+                    for item in sb.remote_access_checks(
+                        project, None, "Hermes state unavailable"
+                    )
+                }
+            mode_problems.assert_called_once()
+            self.assertFalse(checks["auth provider"].ok)
+            self.assertIn("remote mode", checks)
+            self.assertFalse(checks["remote mode"].ok)
+            self.assertIn("caddy not running", checks["remote mode"].detail)
+
     def test_remote_access_checks_reject_basic_with_nonloopback_url(self):
         with tempfile.TemporaryDirectory() as tmp_name:
             project = make_project(
