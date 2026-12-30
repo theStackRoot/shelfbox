@@ -7957,8 +7957,8 @@ def upgrade_release(project: Project, archive: Path) -> dict[str, Any]:
             tx = begin_transaction(project, "release-upgrade", include_managed=True)
             try:
                 apply_release_files(project, files)
-                tx.stack_touched = True
                 port, image_ref = _install_preflight(project)
+                tx.stack_touched = True
                 _install_locked(
                     project,
                     port=port,
